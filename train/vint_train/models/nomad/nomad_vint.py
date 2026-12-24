@@ -69,70 +69,45 @@ class NoMaD_ViNT(nn.Module):
         self.avg_pool_mask = torch.cat([1 - self.no_mask.float(), (1 - self.goal_mask.float()) * ((self.context_size + 2)/(self.context_size + 1))], dim=0)
 
 
+    def encode_goal_token(self, current, goal):
+        """The joint current/goal token, before temporal attention."""
+        features = self.goal_encoder.extract_features(torch.cat((current, goal), dim=1))
+        pooled = self.goal_encoder._avg_pooling(features).flatten(1)
+        return self.compress_goal_enc(self.goal_encoder._dropout(pooled))
+
+    def pool_observations(self, features):
+        pooled = self.obs_encoder._avg_pooling(features).flatten(1)
+        return self.compress_obs_enc(self.obs_encoder._dropout(pooled))
+
+    def temporal_condition(self, observations, goal_token, goal_mask=None):
+        """Fuse chronological [B,T,D] tokens and one [B,D] goal token."""
+        sequence = torch.cat((observations, goal_token[:, None]), dim=1)
+        device = sequence.device
+        padding = None
+        if goal_mask is not None:
+            indices = goal_mask.to(device=device, dtype=torch.long)
+            padding = self.all_masks.to(device).index_select(0, indices)
+        if self.positional_encoding:
+            sequence = self.positional_encoding(sequence)
+        tokens = self.sa_encoder(sequence, src_key_padding_mask=padding)
+        if padding is not None:
+            weights = self.avg_pool_mask.to(device).index_select(0, indices)
+            tokens = tokens * weights.unsqueeze(-1)
+        return tokens.mean(dim=1)
+
     def forward(self, obs_img: torch.Tensor, goal_img: torch.Tensor,
                 input_goal_mask: torch.Tensor = None, return_visitation: bool = False):
-
-        device = obs_img.device
-        batch_size = obs_img.shape[0]
         spatial = getattr(self, "spatial_bottleneck", None)
         if return_visitation and spatial is None:
             raise ValueError("Spatial outputs require an SPATIAL_BOTTLENECK model")
 
-        # Initialize the goal encoding
-        goal_encoding = torch.zeros((obs_img.size()[0], 1, self.goal_encoding_size)).to(device)
-        
-        # Get the input goal mask 
-        goal_mask = input_goal_mask.to(device) if input_goal_mask is not None else None
-
-        # Get the goal encoding
-        obsgoal_img = torch.cat([obs_img[:, 3*self.context_size:, :, :], goal_img], dim=1) # concatenate the obs image/context and goal image --> non image goal?
-        obsgoal_encoding = self.goal_encoder.extract_features(obsgoal_img) # get encoding of this img 
-        obsgoal_encoding = self.goal_encoder._avg_pooling(obsgoal_encoding) # avg pooling 
-        
-        if self.goal_encoder._global_params.include_top:
-            obsgoal_encoding = obsgoal_encoding.flatten(start_dim=1)
-            obsgoal_encoding = self.goal_encoder._dropout(obsgoal_encoding)
-        obsgoal_encoding = self.compress_goal_enc(obsgoal_encoding)
-
-        if len(obsgoal_encoding.shape) == 2:
-            obsgoal_encoding = obsgoal_encoding.unsqueeze(1)
-        assert obsgoal_encoding.shape[2] == self.goal_encoding_size
-        goal_encoding = obsgoal_encoding
-        
-        # Get the observation encoding
-        obs_img = torch.split(obs_img, 3, dim=1)
-        obs_img = torch.concat(obs_img, dim=0)
-
-        obs_encoding = self.obs_encoder.extract_features(obs_img)
-        # torch.concat above is frame-major: [oldest batch, ..., current batch].
-        # Retain only the current frame's spatial features for the SPATIAL_BOTTLENECK branch.
-        current_features = obs_encoding[-batch_size:] if spatial is not None else None
-        obs_encoding = self.obs_encoder._avg_pooling(obs_encoding)
-        if self.obs_encoder._global_params.include_top:
-            obs_encoding = obs_encoding.flatten(start_dim=1)
-            obs_encoding = self.obs_encoder._dropout(obs_encoding)
-        obs_encoding = self.compress_obs_enc(obs_encoding)
-        obs_encoding = obs_encoding.unsqueeze(1)
-        obs_encoding = obs_encoding.reshape((self.context_size+1, -1, self.obs_encoding_size))
-        obs_encoding = torch.transpose(obs_encoding, 0, 1)
-        obs_encoding = torch.cat((obs_encoding, goal_encoding), dim=1)
-        
-        # If a goal mask is provided, mask some of the goal tokens
-        if goal_mask is not None:
-            no_goal_mask = goal_mask.long()
-            src_key_padding_mask = torch.index_select(self.all_masks.to(device), 0, no_goal_mask)
-        else:
-            src_key_padding_mask = None
-        
-        # Apply positional encoding 
-        if self.positional_encoding:
-            obs_encoding = self.positional_encoding(obs_encoding)
-
-        obs_encoding_tokens = self.sa_encoder(obs_encoding, src_key_padding_mask=src_key_padding_mask)
-        if src_key_padding_mask is not None:
-            avg_mask = torch.index_select(self.avg_pool_mask.to(device), 0, no_goal_mask).unsqueeze(-1)
-            obs_encoding_tokens = obs_encoding_tokens * avg_mask
-        obs_encoding_tokens = torch.mean(obs_encoding_tokens, dim=1)
+        goal = self.encode_goal_token(obs_img[:, 3*self.context_size:], goal_img)
+        # Frame-major: [oldest batch, ..., current batch].
+        features = self.obs_encoder.extract_features(torch.cat(obs_img.split(3, dim=1), dim=0))
+        current_features = features[-len(obs_img):]
+        observations = self.pool_observations(features).reshape(
+            self.context_size + 1, len(obs_img), self.obs_encoding_size).transpose(0, 1)
+        obs_encoding_tokens = self.temporal_condition(observations, goal, input_goal_mask)
 
         if spatial is not None and (self.spatial_bottleneck_mode == "bottleneck" or return_visitation):
             spatial_tokens = (spatial.encode(current_features)

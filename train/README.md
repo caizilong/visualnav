@@ -1,3 +1,7 @@
+### 第五章多尺度时空特征记忆
+
+已有完整 SR-NoMaD 权重时，参见[记忆分支训练、CARLA 接入和 M0–M7 回放说明](MEMORY.md)。独立入口为 `python -m vint_train.training.memory_train`，原模型保持冻结。
+
 ### 训练
 
 在 [nomad.yaml](config/nomad.yaml) 中设置两个独立的开关：
