@@ -4,7 +4,12 @@
 
 ### 第五章多尺度时空特征记忆
 
-已有完整 SR-NoMaD 权重时，参见[记忆分支训练、CARLA 接入和 M0–M7 回放说明](MEMORY.md)。独立入口为 `python -m vint_train.training.memory_train`，原模型保持冻结。
+已有完整 SR-NoMaD 权重时，运行 [memory_train.py](vint_train/training/memory_train.py) 训练记忆分支，原模型保持冻结。CARLA 接入和离线回放见 [carla_memory.py](examples/carla_memory.py)。在 `train/` 下可查看两个入口的参数。
+
+```bash
+python -m vint_train.training.memory_train --help
+python -m examples.carla_memory --help
+```
 
 ### 训练
 

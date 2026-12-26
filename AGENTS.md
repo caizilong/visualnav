@@ -17,5 +17,5 @@ conda run -n "$CARLA_CONDA_ENV" python -c 'import carla; print(carla.__file__)'
 ```
 
 - 服务端入口为 `$CARLA_ROOT/CarlaUE4.sh`，Python 示例在 `$CARLA_ROOT/PythonAPI/examples/`。仅检查导入或离线回放时无需启动服务端。
-- 记忆分支的接入和回放见 [train/MEMORY.md](train/MEMORY.md) 和 [train/examples/carla_memory.py](train/examples/carla_memory.py)。
+- 记忆分支使用 [memory_train.py](train/vint_train/training/memory_train.py) 训练，CARLA 接入和离线回放见 [carla_memory.py](train/examples/carla_memory.py)。
 - 通用训练逻辑与仿真平台解耦。CARLA 数据导出格式尚未确定，涉及格式、坐标转换或其他未明确的需求时先向用户确认。

@@ -34,7 +34,7 @@ cat "$CARLA_ROOT/VERSION"
 conda run -n "$CARLA_CONDA_ENV" python -c 'import carla; print(carla.__file__)'
 ```
 
-Use `$CARLA_ROOT/CarlaUE4.sh` to start the simulator when needed. [Training and calibration](train/README.md) and [offline memory replay](train/MEMORY.md) use the existing `nomad_train` environment from `train/`. The project has no CARLA-specific data exporter.
+Use `$CARLA_ROOT/CarlaUE4.sh` to start the simulator when needed. Run [memory training](train/vint_train/training/memory_train.py), [calibration](train/README.md) and [offline memory replay](train/examples/carla_memory.py) from `train/` in the `nomad_train` environment. The project has no CARLA-specific data exporter.
 
 ## Train
 
