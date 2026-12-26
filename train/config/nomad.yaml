@@ -124,11 +124,11 @@ wandb_log_freq: 10 # in iterations
 eval_freq: 1 # in epochs
 
 # With both modules disabled, use the datasets and training settings above.
-# Set training_profile: habitat_scratch to train the Habitat baseline with both disabled.
-# Enabling either module or passing a Habitat ablation flag selects habitat_scratch.
-habitat_training:
+# Set training_profile: simulation_scratch for a baseline on exported trajectories.
+# Enabling either module or passing an ablation flag selects this profile automatically.
+simulation_training:
   initialization: scratch
-  project_name: nomad_habitat
+  project_name: nomad_simulation
   run_name: scratch
   datasets: {}
   scheduler: linear_warmup_cosine
@@ -147,10 +147,10 @@ habitat_training:
   eval_fraction: 1.0
 
 simulation:
-  manifest: ../datasets/habitat/manifest.json
-  action_statistics: ../datasets/habitat/action_stats.json
-  trajectory_region_statistics: ../datasets/habitat/trajectory_region_statistics.json
-  # cache_dir: /data/habitat/nomad_cache
+  # Set these paths to the existing export and statistics before scratch training.
+  manifest: ../datasets/simulation/manifest.json
+  action_statistics: ../datasets/simulation/action_stats.json
+  trajectory_region_statistics: ../datasets/simulation/trajectory_region_statistics.json
 
 spatial_bottleneck:
   enabled: false

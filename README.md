@@ -24,6 +24,18 @@ This repository contains code for training our family of models with your own da
 - `./deployment/src/navigate.sh`: script that deploys a trained GNM/ViNT/NoMaD model on the robot to navigate to a desired goal in the generated topological graph. Please see relevant sections below for configuration settings.
 - `./deployment/src/explore.sh`: script that deploys a trained NoMaD model on the robot to randomly explore its environment. Please see relevant sections below for configuration settings.
 
+## Local CARLA environment
+
+This workstation uses CARLA 0.9.16 in the `carla` Conda environment. The server location and environment name are in [config/carla.env](config/carla.env). Run these checks from the repository root.
+
+```bash
+source config/carla.env
+cat "$CARLA_ROOT/VERSION"
+conda run -n "$CARLA_CONDA_ENV" python -c 'import carla; print(carla.__file__)'
+```
+
+Use `$CARLA_ROOT/CarlaUE4.sh` to start the simulator when needed. [Training and calibration](train/README.md) and [offline memory replay](train/MEMORY.md) use the existing `nomad_train` environment from `train/`. The project has no CARLA-specific data exporter.
+
 ## Train
 
 This subfolder contains code for processing datasets and training models from your own data.
@@ -39,7 +51,7 @@ Run the commands below inside the `vint_release/` (topmost) directory:
     ```
 2. Source the conda environment:
     ```
-    conda activate vint_train
+    conda activate nomad_train
     ```
 3. Install the vint_train packages:
     ```bash
@@ -149,7 +161,7 @@ If you want to use our checkpoints, you can download the `*.pth` files from [thi
 
 Deployment uses **ROS 2 Humble and Python 3.10**. See [deployment/README.md](deployment/README.md) for environment setup, navigation/exploration, control topics, optional camera/joystick/mux launch, and ROS 2 bag recording.
 
-The wrapper scripts start the policy and a controller with matching legacy or metric command semantics. Hardware drivers and Habitat's simulator control adapter are supplied by the target platform. GOAL_RELATION training and calibration are documented in [docs/GOAL_RELATION_HABITAT.md](docs/GOAL_RELATION_HABITAT.md).
+The wrapper scripts start the policy and a controller with matching legacy or metric command semantics. Hardware drivers and simulator adapters are supplied by the target platform.
 
 ## Citing
 ```

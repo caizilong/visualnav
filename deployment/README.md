@@ -1,6 +1,6 @@
 # ROS 2 deployment
 
-The deployment nodes use **ROS 2 Humble, rclpy and Python 3.10**. Humble's system-installed Python extensions cannot load in the existing Python 3.9 `habitat-nav` environment. Keep Habitat's simulator environment separate, or rebuild it with a compatible Python/ROS installation.
+The deployment nodes use **ROS 2 Humble, rclpy and Python 3.10**. For CARLA, run the simulator client in its own [Conda environment](../README.md#local-carla-environment).
 
 ## Environment
 
@@ -59,7 +59,7 @@ For waypoint index 2 and `action_time_step_s=0.2`, prediction time is **0.6 s**.
 
 Control messages are reliable and volatile. Camera subscriptions use best-effort QoS so common sensor publishers can connect. Goal/status/time publishers use transient-local durability; subscribe with matching durability to retrieve their latest state. Enable heartbeats are volatile so restarting a controller cannot replay an old enable signal.
 
-Camera frames need **positive, strictly increasing `header.stamp.sec/nanosec`**. ROS 2 has no `header.seq`. Repeated/zero stamps do not count as new observations or keep the watchdog alive. Publish `/topoplan/reset_episode` before resetting camera timestamps. Context frames use the checkpoint's observation stride and the original frame cadence described in `docs/GOAL_RELATION_HABITAT.md`.
+Camera frames need **positive, strictly increasing `header.stamp.sec/nanosec`**. ROS 2 has no `header.seq`. Repeated/zero stamps do not count as new observations or keep the watchdog alive. Publish `/topoplan/reset_episode` before resetting camera timestamps. For metric checkpoints, supply one camera frame every `action_time_step_s / observation_stride` seconds. The observation buffer samples every `observation_stride` frames.
 
 Watchdogs and controller expiry use monotonic wall time and remain effective when `use_sim_time=true` and `/clock` pauses. ROS remaps/parameters work through `--ros-args`; when using the paired wrappers those arguments go to the policy. Configure the controller separately if it needs different remaps.
 
@@ -77,8 +77,8 @@ bash deployment/src/create_topomap.sh topomap deployment/topomaps/bags/demo
 
 All optional driver nodes default to disabled. Configure camera parameters and joystick button/axis mappings under `deployment/config/`. The ROS 2 mux outputs `/cmd_vel` by default; set `cmd_vel_topic` to your base driver's input. `create_topomap.py` refuses to replace a nonempty map unless `--overwrite` is explicitly supplied. Its output is a consecutive RGB image sequence starting at `0.png`. The legacy training rosbag-processing scripts are separate from this ROS 2 deployment path.
 
-Habitat closed-loop control still requires a simulator adapter that publishes stamped RGB and consumes the robot's velocity commands; ROS 2 migration does not supply the simulator-specific adapter.
+Closed-loop simulation requires an external adapter to publish stamped RGB and translate velocity commands into simulator controls.
 
 ## Verification
 
-Local verification on 2026-11-08: **21 GOAL_RELATION training tests and 10 ROS 2 deployment tests passed** using `nomad_train` (Python 3.10) and the installed Humble runtime. The deployment tests include actual small-model checkpoint loading and inference for exploration/navigation with synthetic RGB over DDS, plus image-timeout stopping. Launch argument loading, CLI help and shell syntax also passed. Real camera/base drivers and Habitat closed-loop navigation remain target-platform acceptance work.
+Local verification on 2026-11-08: **21 GOAL_RELATION training tests and 10 ROS 2 deployment tests passed** using `nomad_train` (Python 3.10) and the installed Humble runtime. The deployment tests include actual small-model checkpoint loading and inference for exploration/navigation with synthetic RGB over DDS, plus image-timeout stopping. Launch argument loading, CLI help and shell syntax also passed. Real camera/base drivers and closed-loop navigation remain target-platform acceptance work.

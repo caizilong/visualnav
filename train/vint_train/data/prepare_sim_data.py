@@ -1,4 +1,4 @@
-"""Validate exported Habitat data and fit action bounds on train trajectories only."""
+"""Validate exported trajectories and fit action bounds on the training split only."""
 
 import argparse
 import json

@@ -1,4 +1,4 @@
-"""Habitat scratch NoMaD/SPATIAL_BOTTLENECK/GOAL_RELATION; SPATIAL_BOTTLENECK reuses targets in the action stream."""
+"""Train NoMaD from scratch on exported trajectories with optional spatial and relation supervision."""
 
 import copy
 import itertools
@@ -93,7 +93,7 @@ def build_action_dataset(bundle, split, config):
     (split_dir / "traj_names.txt").write_text("\n".join(r["name"] for r in records) + "\n")
     spacing = bundle["manifest"]["waypoint_spacing"]
     return ViNT_Dataset(
-        data_folder=str(bundle["root"]), data_split_folder=str(split_dir), dataset_name="habitat",
+        data_folder=str(bundle["root"]), data_split_folder=str(split_dir), dataset_name="simulation",
         image_size=config["image_size"], waypoint_spacing=spacing,
         min_dist_cat=config["distance"]["min_dist_cat"], max_dist_cat=config["distance"]["max_dist_cat"],
         min_action_distance=config["action"]["min_dist_cat"], max_action_distance=config["action"]["max_dist_cat"],
@@ -338,15 +338,15 @@ def evaluate(model, action_dataset, relation_dataset, config, device, epoch):
     return result
 
 
-def run_habitat_scratch(config):
+def run_simulation_scratch(config):
     config = copy.deepcopy(config)
     if config.get("load_run") or config.get("pretrained_checkpoint") or config.get("init_from"):
-        raise ValueError("habitat_scratch forbids pretrained initialization; use resume_from only for complete v2 runs")
+        raise ValueError("simulation_scratch requires random initialization or a complete v2 resume checkpoint")
     if config.get("initialization", "scratch") != "scratch":
         raise ValueError("This experiment protocol requires initialization: scratch")
     config["initialization"] = "scratch"
     if config["model_type"] != "nomad" or config["vision_encoder"] != "nomad_vint" or config.get("learn_angle") or not config.get("normalize", True):
-        raise ValueError("Habitat scratch v1 requires normalized XY NoMaD_ViNT")
+        raise ValueError("simulation_scratch requires normalized XY NoMaD_ViNT")
     defaults = {"batch_size": 4, "relation_batch_size": 4, "eval_batch_size": 4,
                 "gradient_accumulation_steps": 4, "amp": True, "activation_checkpointing": False,
                 "max_norm": 1., "warmup_epochs": 4, "num_workers": 4, "seed": 0,
@@ -365,9 +365,9 @@ def run_habitat_scratch(config):
     if not math.isfinite(float(config["weight_decay"])) or config["weight_decay"] < 0:
         raise ValueError("weight_decay must be finite and nonnegative")
     if config.get("optimizer", "adamw").lower() != "adamw" or not config.get("train", True):
-        raise ValueError("habitat_scratch uses AdamW training; use the separate evaluation command for evaluation")
+        raise ValueError("simulation_scratch requires AdamW training. Run evaluation separately.")
     if config.get("scheduler") not in (None, "linear_warmup_cosine"):
-        raise ValueError("habitat_scratch uses scheduler: linear_warmup_cosine")
+        raise ValueError("simulation_scratch requires the linear_warmup_cosine scheduler")
     config["scheduler"] = "linear_warmup_cosine"
     if config.get("train_subset", 1.) != 1.:
         raise ValueError("An epoch must traverse the whole action training split")
@@ -380,7 +380,7 @@ def run_habitat_scratch(config):
     if config["distance"]["max_dist_cat"] < max(1, config["action"]["min_dist_cat"]):
         raise ValueError("Action supervision is impossible with these distance/action bounds")
     if config.get("datasets"):
-        raise ValueError("habitat_scratch uses simulation.manifest, not public datasets")
+        raise ValueError("For simulation_scratch, clear datasets and set simulation.manifest")
     if config["epochs"] <= config["warmup_epochs"] or config["warmup_epochs"] < 1:
         raise ValueError("Set 0 < warmup_epochs < epochs")
     gpu_ids = config.get("gpu_ids", [0])

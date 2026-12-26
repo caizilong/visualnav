@@ -29,12 +29,12 @@ from vint_train.training.train_eval_loop import (
 
 
 def main(config):
-    if config.get("training_profile") == "habitat_scratch":
-        from vint_train.training.simulation_train import run_habitat_scratch
-        return run_habitat_scratch(config)
+    if config.get("training_profile") == "simulation_scratch":
+        from vint_train.training.simulation_train import run_simulation_scratch
+        return run_simulation_scratch(config)
     if any(config.get(module, {}).get("enabled", False)
            for module in ("spatial_bottleneck", "goal_relation")):
-        raise ValueError("The spatial bottleneck and goal relation modules require habitat_scratch")
+        raise ValueError("The spatial bottleneck and goal relation modules require simulation_scratch")
     assert config["distance"]["min_dist_cat"] < config["distance"]["max_dist_cat"]
     assert config["action"]["min_dist_cat"] < config["action"]["max_dist_cat"]
 
@@ -306,7 +306,7 @@ if __name__ == "__main__":
         help="Path to the config file in train_config folder",
     )
     parser.add_argument("--ablation", choices=("baseline", "r_only", "r_d"),
-                        help="Select the Habitat goal relation variant (baseline, reachability only, "
+                        help="Select the goal relation variant (baseline, reachability only, "
                              "or reachability with path length)")
     parser.add_argument("--spatial-bottleneck-mode", choices=("off", "bottleneck", "auxiliary", "tokens_only",
                                              "global_auxiliary", "pooled_auxiliary", "pooled_bottleneck"),
@@ -325,19 +325,19 @@ if __name__ == "__main__":
 
     config.update(user_config)
 
-    habitat_settings = config.pop("habitat_training", None)
-    if habitat_settings is not None and (
-        config.get("training_profile") == "habitat_scratch"
+    simulation_settings = config.pop("simulation_training", None)
+    if simulation_settings is not None and (
+        config.get("training_profile") == "simulation_scratch"
         or args.ablation or args.spatial_bottleneck_mode or args.resume
         or any(config.get(module, {}).get("enabled", False)
                for module in ("spatial_bottleneck", "goal_relation"))
     ):
-        config.update(habitat_settings)
-        config["training_profile"] = "habitat_scratch"
+        config.update(simulation_settings)
+        config["training_profile"] = "simulation_scratch"
 
     if args.ablation or args.resume or args.spatial_bottleneck_mode:
-        if config.get("training_profile") != "habitat_scratch":
-            parser.error("--ablation, --spatial-bottleneck-mode and --resume require training_profile: habitat_scratch")
+        if config.get("training_profile") != "simulation_scratch":
+            parser.error("--ablation, --spatial-bottleneck-mode and --resume require training_profile: simulation_scratch")
     if args.ablation:
         relation = config.setdefault("goal_relation", {})
         relation["enabled"] = args.ablation != "baseline"

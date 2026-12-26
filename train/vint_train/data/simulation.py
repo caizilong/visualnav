@@ -1,4 +1,4 @@
-"""Habitat file contract and provenance checks; no simulator or torch dependency."""
+"""Validate exported simulation data and provenance without a simulator or torch."""
 
 import hashlib
 import json
@@ -61,10 +61,10 @@ def validate_label_definition(labels):
             raise ValueError(f"Missing label definition: {key}")
     if labels["label_schema_version"] != 1 or labels["distance_unit"] != "meter":
         raise ValueError("Expected label schema 1 with meter distances")
-    if labels["motion_constraint_id"] != "static_footprint_holonomic":
-        raise ValueError("GOAL_RELATION v1 labels describe static footprint geometry, not vehicle dynamics")
-    if labels["query_region"] != "full_scene_navmesh":
-        raise ValueError("GOAL_RELATION v1 requires full_scene_navmesh queries")
+    # The exporter defines these semantics. Keep them in the model and calibration fingerprint.
+    for key in ("motion_constraint_id", "query_region"):
+        if not isinstance(labels[key], str) or not labels[key].strip():
+            raise ValueError(f"Expected a nonempty label definition: {key}")
     result = dict(labels)
     result["max_path_length_m"] = positive(labels["max_path_length_m"], "max_path_length_m")
     tolerance = float(labels["max_projection_error_m"])
@@ -142,10 +142,12 @@ def load_manifest(path, context_size=3, verify_files=True):
     path = Path(path).resolve()
     with path.open() as stream:
         manifest = json.load(stream)
-    if manifest.get("schema_version") != 1 or manifest.get("platform") != "habitat":
-        raise ValueError("Expected Habitat simulation manifest schema_version=1")
+    if manifest.get("schema_version") != 1:
+        raise ValueError("Expected simulation manifest schema_version=1")
+    if not isinstance(manifest.get("platform"), str) or not manifest["platform"].strip():
+        raise ValueError("Provide a nonempty platform identifier for the export")
     if manifest.get("coordinate_frame") != "nomad_xy_ccw":
-        raise ValueError("Convert Habitat coordinates to nomad_xy_ccw before training")
+        raise ValueError("Convert exported coordinates to nomad_xy_ccw before training")
     if not manifest.get("data_revision"):
         raise ValueError("Provide an immutable data_revision for the RGB export")
     if not isinstance(manifest.get("splits"), dict) or set(manifest["splits"]) - set(SPLITS):
