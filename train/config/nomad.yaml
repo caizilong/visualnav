@@ -159,6 +159,8 @@ simulation_training:
   activation_checkpointing: false
   print_log_freq: 50
   checkpoint_every: 10
+  # Save after complete accumulation windows. Zero disables window snapshots.
+  recovery_every: 4000
   eval_sampling_batches: 1
   eval_action_samples: 4
   eval_fraction: 1.0

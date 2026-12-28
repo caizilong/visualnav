@@ -51,6 +51,8 @@ eval_batch_size: 4
 gradient_accumulation_steps: 4
 print_log_freq: 50
 checkpoint_every: 10
+# 每完成指定数量的梯度累积窗口，覆盖保存一次 recovery_window.pt。0 关闭轮内快照。
+recovery_every: 4000
 eval_sampling_batches: 1
 eval_action_samples: 4
 eval_fraction: 1.0

@@ -320,7 +320,7 @@ if __name__ == "__main__":
                                              "global_auxiliary", "pooled_auxiliary", "pooled_bottleneck"),
                         help="Select the trajectory-guided spatial bottleneck or a control for its "
                              "representation, supervision, or feedback")
-    parser.add_argument("--resume", help="Resume a matching full v2 scratch checkpoint at its next epoch")
+    parser.add_argument("--resume", help="Resume simulation training after a saved accumulation window or completed epoch")
     args = parser.parse_args()
 
     config = yaml.safe_load(Path("config/defaults.yaml").read_text())

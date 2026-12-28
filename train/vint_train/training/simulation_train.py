@@ -12,7 +12,7 @@ from pathlib import Path
 import numpy as np
 import torch
 import yaml
-from torch.utils.data import DataLoader, Subset
+from torch.utils.data import DataLoader, RandomSampler, SequentialSampler, Subset
 from diffusers.training_utils import EMAModel
 
 from vint_train.data.simulation import load_manifest, load_action_statistics
@@ -22,7 +22,7 @@ from vint_train.models.factory import build_model
 from vint_train.models.action_codec import normalize_rgb, validate_action_stats
 from vint_train.inference.rgb_policy import make_noise_scheduler, score_rgb_pairs, sample_conditioned_actions
 from .checkpoint import save_checkpoint
-from .simulation_checkpoint import make_sim_checkpoint, restore_sim_checkpoint
+from .simulation_checkpoint import WINDOW_FIELDS, make_sim_checkpoint, restore_sim_checkpoint
 from .goal_relation_train import (action_loss_sums, relation_loss_sums, relation_weight,
                                   window_denominators, weighted_loss, optimizer_update)
 from .relation_metrics import binary_metrics, distance_metrics
@@ -63,6 +63,57 @@ def loader_for(dataset, batch_size, workers, seed, shuffle=True):
                       generator=generator, pin_memory=torch.cuda.is_available())
 
 
+class _ReplayDataset:
+    """Advance worker RNGs on the original indices without decoding images twice."""
+
+    def __init__(self, dataset):
+        self.dataset = dataset
+
+    def __getitem__(self, item):
+        index, replay = item
+        if not replay:
+            return self.dataset[index]
+        data = self.dataset
+        while isinstance(data, Subset):
+            index, data = data.indices[index], data.dataset
+        if type(data) is ViNT_Dataset:
+            # The only random operation in a simulation observation is the goal draw.
+            data._sample_goal(*data.index_to_data[index // data.goals_per_obs])
+        else:
+            # Unknown dataset implementations may perform additional random draws.
+            data[index]
+        return 0
+
+
+def training_iterator(dataset, batch_size, workers, seed, shuffle=True, consumed=0):
+    """Recreate the original shuffle, base worker seeds and batch assignments."""
+    if not consumed:
+        return iter(loader_for(dataset, batch_size, workers, seed, shuffle))
+    if consumed == len(dataset):
+        # No remaining draws from this epoch or relation cycle.
+        return iter(())
+    generator = torch.Generator().manual_seed(seed)
+    sampler = RandomSampler(dataset, generator=generator) if shuffle else SequentialSampler(dataset)
+    source = dataset.dataset if isinstance(dataset, Subset) else dataset
+    replay = workers > 0 and type(source) is not GoalRelationDataset
+    if replay:
+        # Mark the prefix before prefetch. Each worker must see its own random draws,
+        # even when the checkpoint falls partway through a round of worker batches.
+        sampler = ((i, n < consumed) for n, i in enumerate(sampler))
+        dataset = _ReplayDataset(dataset)
+    else:
+        # R/D images are deterministic. For a single-process loader the checkpoint
+        # already holds the main process RNG after these samples.
+        sampler = itertools.islice(sampler, consumed, None)
+    iterator = iter(DataLoader(dataset, batch_size=batch_size, sampler=sampler, num_workers=workers,
+                               worker_init_fn=seed_worker, generator=generator,
+                               pin_memory=torch.cuda.is_available()))
+    if replay:
+        for _ in range(math.ceil(consumed / batch_size)):
+            next(iterator)
+    return iterator
+
+
 def balanced_relation_indices(rows, seed):
     """One shuffled training cycle. Every known pair occurs at least once."""
     codes = getattr(rows, "label_codes", None)
@@ -86,30 +137,45 @@ def balanced_relation_indices(rows, seed):
 
 
 class RelationStream:
-    def __init__(self, dataset, config, epoch):
+    def __init__(self, dataset, config, epoch, consumed_batches=0):
         self.dataset, self.config, self.epoch = dataset, config, epoch
         self.cycle = self.seen = 0
         self.iterator = None
+        while consumed_batches:
+            skipped = self._start_cycle(consumed_batches)
+            consumed_batches -= skipped
+            if consumed_batches:
+                self.cycle += 1
+
+    def _start_cycle(self, skip=0):
+        seed = stream_seed(self.config["seed"], self.epoch, "relation", self.cycle)
+        data = self.dataset
+        balanced = getattr(data, "balanced_training", False)
+        if getattr(data, "turn_index", None) is not None:
+            from vint_train.data.turn_sampling import direction_indices
+            if self.cycle:
+                raise RuntimeError("Directional sampling epoch exhausted prematurely")
+            ids = direction_indices(data.rows.label_codes, data.turn_index,
+                                    data.relation_epoch_size, seed,
+                                    self.config["training_turn_sampling"])
+            sides = data.turn_index[np.isin(data.turn_index[:, 0], ids), 1]
+            self.direction_counts = dict(left=int((sides == 1).sum()), right=int((sides == -1).sum()))
+            data = Subset(data, ids)
+        elif balanced:
+            data = Subset(data, balanced_relation_indices(data.rows, seed))
+        batch_size = self.config["relation_batch_size"]
+        if not len(data):
+            raise ValueError("Cannot sample an empty relation dataset")
+        batches = min(skip, math.ceil(len(data) / batch_size))
+        consumed = min(batches * batch_size, len(data))
+        self.seen += consumed
+        self.iterator = training_iterator(data, batch_size, self.config["num_workers"], seed,
+                                          shuffle=not balanced, consumed=consumed)
+        return batches
 
     def next(self):
         if self.iterator is None:
-            seed = stream_seed(self.config["seed"], self.epoch, "relation", self.cycle)
-            data = self.dataset
-            balanced = getattr(data, "balanced_training", False)
-            if getattr(data, "turn_index", None) is not None:
-                from vint_train.data.turn_sampling import direction_indices
-                if self.cycle:
-                    raise RuntimeError("Directional sampling epoch exhausted prematurely")
-                ids = direction_indices(data.rows.label_codes, data.turn_index,
-                                        data.relation_epoch_size, seed,
-                                        self.config["training_turn_sampling"])
-                sides = data.turn_index[np.isin(data.turn_index[:, 0], ids), 1]
-                self.direction_counts = dict(left=int((sides == 1).sum()), right=int((sides == -1).sum()))
-                data = Subset(data, ids)
-            elif balanced:
-                data = Subset(data, balanced_relation_indices(data.rows, seed))
-            self.iterator = iter(loader_for(data, self.config["relation_batch_size"],
-                                             self.config["num_workers"], seed, shuffle=not balanced))
+            self._start_cycle()
         try:
             batch = next(self.iterator)
         except StopIteration:
@@ -188,11 +254,8 @@ def autocast(config, device):
 
 
 def train_epoch(model, ema, optimizer, scaler, noise_scheduler, action_dataset,
-                relation_dataset, config, device, epoch, successful_steps, folder):
+                relation_dataset, config, device, epoch, successful_steps, folder, *, snapshot=None, progress=None):
     model.train()
-    actions = iter(loader_for(action_dataset, config["batch_size"], config["num_workers"],
-                              stream_seed(config["seed"], epoch, "action")))
-    relation_stream = RelationStream(relation_dataset, config, epoch) if relation_dataset is not None else None
     mask_generator = torch.Generator().manual_seed(stream_seed(config["seed"], epoch, "mask"))
     diffusion_streams = DiffusionStreams(config["seed"], epoch, device)
     totals = {k: 0 for k in ("windows", "updates", "amp_skips", "unsupervised_windows", "action_samples",
@@ -206,6 +269,20 @@ def train_epoch(model, ema, optimizer, scaler, noise_scheduler, action_dataset,
     spatial_bottleneck = config.get("spatial_bottleneck", {})
     spatial_bottleneck_enabled = spatial_bottleneck.get("enabled", False)
     visitation = VisitationMetrics(spatial_bottleneck.get("visitation_head_trained", False), spatial_bottleneck.get("prior_probability")) if spatial_bottleneck_enabled else None
+    if progress is not None:
+        if totals.keys() != progress["totals"].keys():
+            raise ValueError("Incompatible training counters in recovery checkpoint")
+        totals, objectives, visitation = progress["totals"], progress["objectives"], progress["visitation"]
+        mask_generator.set_state(progress["mask_rng"])
+        diffusion_streams.noise.set_state(progress["noise_rng"])
+        diffusion_streams.timesteps.set_state(progress["timestep_rng"])
+    consumed_batches = math.ceil(totals["action_samples"] / config["batch_size"])
+    actions = training_iterator(action_dataset, config["batch_size"], config["num_workers"],
+                                stream_seed(config["seed"], epoch, "action"), consumed=totals["action_samples"])
+    relation_stream = (RelationStream(relation_dataset, config, epoch, consumed_batches)
+                       if relation_dataset is not None else None)
+    if (relation_stream.seen if relation_stream else 0) != totals["relation_samples"]:
+        raise ValueError("Relation sample count differs from the recovery checkpoint")
     while True:
         window = list(itertools.islice(actions, config["gradient_accumulation_steps"]))
         if not window:
@@ -298,6 +375,8 @@ def train_epoch(model, ema, optimizer, scaler, noise_scheduler, action_dataset,
             record["did_update"] = False
             totals["unsupervised_windows"] += 1
         append_json(Path(folder) / "steps.jsonl", record)
+        if snapshot is not None:
+            snapshot(successful_steps, totals, objectives, visitation, mask_generator, diffusion_streams)
         if config["print_log_freq"] > 0 and totals["windows"] % config["print_log_freq"] == 0:
             print(f"epoch={epoch} window={totals['windows']} successful_steps={successful_steps} objective={objective:.6g}")
     optimizer.zero_grad(set_to_none=True)
@@ -401,9 +480,12 @@ def evaluate(model, action_dataset, relation_dataset, config, device, epoch):
     return result
 
 
-def run_simulation_scratch(config, *, stop_after_epoch=None, validation_fn=None):
+def run_simulation_scratch(config, *, stop_after_epoch=None, validation_fn=None, recovery_every=None):
     """An optional one-based stop boundary never shortens the LR schedule."""
     config = copy.deepcopy(config)
+    if recovery_every is not None:
+        config["recovery_every"] = recovery_every
+    recovery_every = config.setdefault("recovery_every", 0)
     if config.get("load_run") or config.get("pretrained_checkpoint") or config.get("init_from"):
         raise ValueError("simulation_scratch requires random initialization or a complete v2 resume checkpoint")
     if config.get("initialization", "scratch") != "scratch":
@@ -420,7 +502,7 @@ def run_simulation_scratch(config, *, stop_after_epoch=None, validation_fn=None)
     for key in ("batch_size", "relation_batch_size", "eval_batch_size", "gradient_accumulation_steps", "epochs"):
         if type(config[key]) is not int or config[key] < 1:
             raise ValueError(f"{key} must be a positive integer")
-    for key in ("num_workers", "seed", "warmup_epochs", "checkpoint_every"):
+    for key in ("num_workers", "seed", "warmup_epochs", "checkpoint_every", "recovery_every"):
         if type(config[key]) is not int or config[key] < 0:
             raise ValueError(f"{key} must be a nonnegative integer")
     for key in ("lr", "max_norm"):
@@ -575,10 +657,17 @@ def run_simulation_scratch(config, *, stop_after_epoch=None, validation_fn=None)
     if config.get("spatial_bottleneck", {}).get("enabled", False):
         spec["spatial_bottleneck"] = copy.deepcopy(config["spatial_bottleneck"])
         spec["normalization"] += "; visitation_valid_sample_count"
+    progress = None
     epoch_start = successful_steps = 0
     if config.get("resume_from"):
         saved = torch.load(config["resume_from"], map_location="cpu", weights_only=False)
-        epoch_start, successful_steps = restore_sim_checkpoint(saved, model, ema, optimizer, scheduler, scaler, spec, bundle["fingerprint"])
+        epoch_start, successful_steps = restore_sim_checkpoint(
+            saved, model, ema, optimizer, scheduler, scaler, spec, bundle["fingerprint"],
+            action_size=len(action_train))
+        if saved["checkpoint_boundary"] == "window":
+            progress = {key: saved[key] for key in WINDOW_FIELDS}
+            print(f"Resuming epoch {epoch_start} after {progress['totals']['windows']} complete windows")
+        del saved
     (folder / "resolved_config.yaml").write_text(yaml.safe_dump(config, sort_keys=False))
     (folder / "dataset_manifest.json").write_text(json.dumps({"manifest": bundle["manifest"],
                                                             "files": bundle["file_hashes"]}, indent=2, allow_nan=False))
@@ -608,13 +697,30 @@ def run_simulation_scratch(config, *, stop_after_epoch=None, validation_fn=None)
     end = config["epochs"] if stop_after_epoch is None else stop_after_epoch
     if type(end) is not int or not epoch_start < end <= config["epochs"]:
         raise ValueError("Invalid stop boundary for this training schedule")
+
+    def snapshot(updates, totals, objectives, visits, mask_generator, streams):
+        if totals["windows"] % recovery_every:
+            return
+        # A complete accumulation window has no pending gradients. Even a final
+        # window still needs the scheduler step and evaluation for this epoch.
+        state = make_sim_checkpoint(model, ema, optimizer, scheduler, scaler, epoch, updates, spec,
+                                    bundle["fingerprint"], config,
+                                    {"manifest": bundle["manifest"], "files": bundle["file_hashes"]})
+        state.update(checkpoint_boundary="window", totals=totals, objectives=objectives,
+                     visitation=visits, mask_rng=mask_generator.get_state(),
+                     noise_rng=streams.noise.get_state(), timestep_rng=streams.timesteps.get_state(),
+                     elapsed_s=time.monotonic() - started, wall_start=wall_start)
+        save_checkpoint(state, str(folder / "recovery_window.pt"))
+
     for epoch in range(epoch_start, end):
-        started = time.monotonic()
-        wall_start = time.time()
+        started = time.monotonic() - (progress["elapsed_s"] if progress else 0.)
+        wall_start = progress["wall_start"] if progress else time.time()
         if device.type == "cuda":
             torch.cuda.reset_peak_memory_stats(device)
         train_metrics, successful_steps = train_epoch(model, ema, optimizer, scaler, noise_scheduler,
-            action_train, relation_train, config, device, epoch, successful_steps, folder)
+            action_train, relation_train, config, device, epoch, successful_steps, folder,
+            snapshot=snapshot if recovery_every else None, progress=progress)
+        progress = None
         if device.type == "cuda":
             torch.cuda.synchronize(device)
             train_metrics["peak_cuda_reserved_bytes"] = torch.cuda.max_memory_reserved(device)

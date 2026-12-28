@@ -37,6 +37,23 @@ python train.py -c config/sr_nomad_fisheye_v2.yaml
 
 预处理版本写入模型配置、数据指纹与 FP32 图像缓存。R/D 训练会复用同一划分的动作图像缓存。后续训练记忆分支时，若 `--data-root` 与原训练所用图像目录相同，且 `--train-split`、`--val-split` 分别指向同一次仿真训练生成的缓存划分目录，也可复用缓存。各划分目录包含 `traj_names.txt`，默认位于清单所在目录的 `.nomad_cache/<数据指纹>/<划分名>/`。
 
+## 仿真训练中断后继续
+
+`simulation_scratch` 支持在一个 epoch 内续训。鱼眼 v2 配置的 `recovery_every: 4000` 表示每完成 4,000 个梯度累积窗口，原子替换当前运行目录里的 `recovery_window.pt`。每个 epoch 重新计数。默认一个窗口包含 4 个动作微批，联合训练时同步读取 4 个 R/D 微批。最后不足 4 个微批时也算一个窗口。AMP 跳过更新和无监督窗口照常计数。设为 `0` 可只保留原有的整轮检查点。
+
+在 `train/` 下使用与原训练相同的配置和消融选项，将示例路径换成实际运行目录。两条命令按需要选择一条。
+
+```bash
+# 从已保存窗口的下一个微批继续
+python train.py -c config/sr_nomad_fisheye_v2.yaml --resume logs/RUN/recovery_window.pt
+# 从完整 epoch 的下一轮开始
+python train.py -c config/sr_nomad_fisheye_v2.yaml --resume logs/RUN/checkpoint_latest.pth
+```
+
+如果两种文件都存在，选择进度较新的文件。整轮保存后，之前的窗口文件仍会保留。恢复会创建新的运行目录，旧日志保持原样。新目录的 `steps.jsonl` 只记录恢复后执行的窗口，`metrics.jsonl` 汇总整轮。最后一个窗口之后中断时，恢复会完成学习率调度和验证。
+
+快照包含模型、EMA、优化器、学习率调度、AMP、随机数状态和本轮累计指标。恢复时根据原始种子重建动作与 R/D 采样顺序，已保存的窗口不会再次反向传播。保持数据、模型、训练计划、批大小、累积步数、加载进程数、软硬件环境和 GPU 排列一致。保存间隔可调整。只加载可信来源的检查点。不同硬件或非确定性算子可能造成数值差异。
+
 ## 训练选项与校准
 
 目标关系训练需要可达性标签，启用距离监督还需要经过验证的最短路径。原生 `go_stanford` 缺少这些信息。记忆分支依赖已经训练好的空间瓶颈和目标关系联合模型。
