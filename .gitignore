@@ -1,153 +1,113 @@
-train/logs/*
-train/datasets/*
-/datasets/
-/docs/*
-!/docs/SPATIAL_BOTTLENECK_*.md
-!/docs/GOAL_RELATION_*.md
-train/vint_train/data/data_splits/*
-train/wandb/*
-train/gnm_dataset/*
-*_test.yaml
+# Publish the training and deployment code only. Keep datasets, carla_data,
+# diffusion_policy, workstation settings, papers and notes outside Git.
+/*
+!/.gitignore
+!/LICENSE
+!/README.md
+!/train/
+!/deployment/
 
+# Training entry points and package. Local converters and plotting scripts
+# sit alongside these files in the working tree.
+/train/*
+!/train/README.md
+!/train/setup.py
+!/train/train.py
+!/train/train_environment.yml
+!/train/config/
+!/train/vint_train/
+/train/config/*
+!/train/config/*.yaml
+/train/vint_train/process_data/
+/train/vint_train/models/nomad/vib_placeholder.py
+/train/vint_train/training/compare_ablation_runs.py
+/train/vint_train/training/evaluate_action_adaptation.py
+/train/vint_train/training/v2_*.py
+
+# ROS 2 runtime and configuration. Maps, recordings and weights stay local.
+/deployment/*
+!/deployment/README.md
+!/deployment/deployment_environment.yaml
+!/deployment/config/
+!/deployment/src/
+
+# Local checks, examples and experimental configurations at any depth.
+test/
+tests/
+testing/
+examples/
+example/
+samples/
+sample/
+demos/
+demo/
+test_*.py
+*_test.py
+*_test.yaml
+test_*.yaml
+*_smoke.yaml
+*.local.yaml
+*.ipynb
+
+# Data, checkpoints and generated output.
+datasets/
+data_splits/
+.nomad_cache/
+logs/
+wandb/
+runs/
+outputs/
+checkpoints/
+model_weights/
+topomaps/
+*.bag
+*.db3
+*.mcap
+*.mdb
+*.lmdb
+*.pkl
+*.npy
+*.npz
+*.h5
+*.hdf5
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+*.onnx
+*.log
+*.jsonl
+*.csv
+*.pdf
 *.png
 *.jpg
-*.pth
-*.mp4
+*.jpeg
 *.gif
+*.mp4
 
-deployment/model_weights/*
-deployment/topomaps/*
-
-.vscode/*
-*/.vscode/*
-
-
-# Byte-compiled / optimized / DLL files
+# Local environments, credentials, editors and Python build artifacts.
+.env
+.env.*
+*.env
+*.pem
+*.key
+.venv/
+venv/
+env/
+.vscode/
+.idea/
 __pycache__/
 *.py[cod]
-*$py.class
-
-# C extensions
 *.so
-
-# Distribution / packaging
-.Python
-build/
-develop-eggs/
-dist/
-downloads/
-eggs/
-.eggs/
-lib/
-lib64/
-parts/
-sdist/
-var/
-wheels/
-pip-wheel-metadata/
-share/python-wheels/
 *.egg-info/
-.installed.cfg
 *.egg
-MANIFEST
-
-# PyInstaller
-#  Usually these files are written by a python script from a template
-#  before PyInstaller builds the exe, so as to inject date/other infos into it.
-*.manifest
-*.spec
-
-# Installer logs
-pip-log.txt
-pip-delete-this-directory.txt
-
-# Unit test / coverage reports
+build/
+dist/
+.cache/
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
+.coverage*
 htmlcov/
 .tox/
-.nox/
-.coverage
-.coverage.*
-.cache
-nosetests.xml
-coverage.xml
-*.cover
-*.py,cover
-.hypothesis/
-.pytest_cache/
-
-# Translations
-*.mo
-*.pot
-
-# Django stuff:
-*.log
-local_settings.py
-db.sqlite3
-db.sqlite3-journal
-
-# Flask stuff:
-instance/
-.webassets-cache
-
-# Scrapy stuff:
-.scrapy
-
-# Sphinx documentation
-docs/_build/
-
-# PyBuilder
-target/
-
-# Jupyter Notebook
-.ipynb_checkpoints
-
-# IPython
-profile_default/
-ipython_config.py
-
-# pyenv
-.python-version
-
-# pipenv
-#   According to pypa/pipenv#598, it is recommended to include Pipfile.lock in version control.
-#   However, in case of collaboration, if having platform-specific dependencies or dependencies
-#   having no cross-platform support, pipenv may install dependencies that don't work, or not
-#   install all needed dependencies.
-#Pipfile.lock
-
-# PEP 582; used by e.g. github.com/David-OConnor/pyflow
-__pypackages__/
-
-# Celery stuff
-celerybeat-schedule
-celerybeat.pid
-
-# SageMath parsed files
-*.sage.py
-
-# Environments
-.env
-.venv
-env/
-venv/
-ENV/
-env.bak/
-venv.bak/
-
-# Spyder project settings
-.spyderproject
-.spyproject
-
-# Rope project settings
-.ropeproject
-
-# mkdocs documentation
-/site
-
-# mypy
-.mypy_cache/
-.dmypy.json
-dmypy.json
-
-# Pyre type checker
-.pyre/
+.ipynb_checkpoints/

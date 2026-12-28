@@ -11,6 +11,7 @@ from vint_train.visualizing.action_utils import visualize_traj_pred, plot_trajs_
 from vint_train.visualizing.distance_utils import visualize_dist_pred
 from vint_train.visualizing.visualize_utils import to_numpy, from_numpy
 from vint_train.training.logger import Logger
+from vint_train.training.trajectory_visitation import VisitationMetrics, visitation_targets, visitation_loss_sum
 from vint_train.data.data_utils import VISUALIZATION_IMAGE_SIZE
 from diffusers.schedulers.scheduling_ddpm import DDPMScheduler
 from diffusers.training_utils import EMAModel
@@ -532,6 +533,19 @@ def _compute_losses_nomad(
     return results
 
 
+def _encode_nomad(model, obs, goal, mask, batch, visitation_config, metrics):
+    """Use the same masked condition for the action, distance and spatial tasks."""
+    output = model("vision_encoder", obs_img=obs, goal_img=goal, input_goal_mask=mask,
+                   return_visitation=visitation_config is not None)
+    if visitation_config is None:
+        return output, None
+    target, valid, counts = visitation_targets(batch, visitation_config, obs.device, goal_mask=mask)
+    logits = output["visitation_logits"]
+    metrics.update(logits, target, valid, counts)
+    loss = visitation_loss_sum(logits, target, valid) / valid.sum().clamp_min(1)
+    return output["condition"], loss
+
+
 def train_nomad(
     model: nn.Module,
     ema_model: EMAModel,
@@ -549,6 +563,7 @@ def train_nomad(
     image_log_freq: int = 1000,
     num_images_log: int = 8,
     use_wandb: bool = True,
+    visitation_config: Optional[dict] = None,
 ):
     """
     Train the model for one epoch.
@@ -573,6 +588,7 @@ def train_nomad(
     model.train()
     num_batches = len(dataloader)
     epoch_losses = {"total_loss": [], "dist_loss": [], "diffusion_loss": []}
+    visitation = VisitationMetrics() if visitation_config else None
 
     uc_action_loss_logger = Logger("uc_action_loss", "train", window_size=print_log_freq)
     uc_action_waypts_cos_sim_logger = Logger(
@@ -609,8 +625,8 @@ def train_nomad(
                 distance,
                 goal_pos,
                 dataset_idx,
-                action_mask, 
-            ) = data
+                action_mask,
+            ) = data[:7]
             
             obs_images = torch.split(obs_image, 3, dim=1)
             batch_viz_obs_images = TF.resize(obs_images[-1], VISUALIZATION_IMAGE_SIZE[::-1])
@@ -624,7 +640,9 @@ def train_nomad(
 
             # Generate random goal mask
             goal_mask = (torch.rand((B,)) < goal_mask_prob).long().to(device)
-            obsgoal_cond = model("vision_encoder", obs_img=batch_obs_images, goal_img=batch_goal_images, input_goal_mask=goal_mask)
+            obsgoal_cond, visitation_loss = _encode_nomad(
+                model, batch_obs_images, batch_goal_images, goal_mask, data, visitation_config, visitation
+            )
             
             # Get distance label
             distance = distance.float().to(device)
@@ -662,6 +680,8 @@ def train_nomad(
             
             # Total loss
             loss = alpha * dist_loss + (1-alpha) * diffusion_loss
+            if visitation_loss is not None:
+                loss = loss + visitation_config["spatial_bottleneck"]["lambda_visitation"] * visitation_loss
 
             # Optimize
             loss.backward()
@@ -729,7 +749,10 @@ def train_nomad(
 
     # Evaluation uses EMA weights and does not need the final training gradients.
     optimizer.zero_grad(set_to_none=True)
-    return {key: float(np.mean(values)) for key, values in epoch_losses.items()}
+    result = {key: float(np.mean(values)) for key, values in epoch_losses.items()}
+    if visitation is not None:
+        result["visitation"] = visitation.report()
+    return result
 
 @torch.no_grad()
 def evaluate_nomad(
@@ -748,6 +771,7 @@ def evaluate_nomad(
     num_images_log: int = 8,
     eval_fraction: float = 0.25,
     use_wandb: bool = True,
+    visitation_config: Optional[dict] = None,
 ):
     """
     Evaluate the model on the given evaluation dataset.
@@ -803,6 +827,7 @@ def evaluate_nomad(
     epoch_losses = {"diffusion_eval_loss (random masking)": [],
                     "diffusion_eval_loss (no masking)": [],
                     "diffusion_eval_loss (goal masking)": []}
+    visitation = VisitationMetrics() if visitation_config else None
 
     with tqdm.tqdm(
         itertools.islice(dataloader, num_batches), 
@@ -819,7 +844,7 @@ def evaluate_nomad(
                 goal_pos,
                 dataset_idx,
                 action_mask,
-            ) = data
+            ) = data[:7]
             
             obs_images = torch.split(obs_image, 3, dim=1)
             batch_viz_obs_images = TF.resize(obs_images[-1], VISUALIZATION_IMAGE_SIZE[::-1])
@@ -836,7 +861,9 @@ def evaluate_nomad(
             goal_mask = torch.ones_like(rand_goal_mask).long().to(device)
             no_mask = torch.zeros_like(rand_goal_mask).long().to(device)
 
-            rand_mask_cond = ema_model("vision_encoder", obs_img=batch_obs_images, goal_img=batch_goal_images, input_goal_mask=rand_goal_mask)
+            rand_mask_cond, _ = _encode_nomad(
+                ema_model, batch_obs_images, batch_goal_images, rand_goal_mask, data, visitation_config, visitation
+            )
 
             obsgoal_cond = ema_model("vision_encoder", obs_img=batch_obs_images, goal_img=batch_goal_images, input_goal_mask=no_mask)
             obsgoal_cond = obsgoal_cond.flatten(start_dim=1)
@@ -941,7 +968,10 @@ def evaluate_nomad(
                     use_wandb,
                 )
 
-    return {key: float(np.mean(values)) for key, values in epoch_losses.items()}
+    result = {key: float(np.mean(values)) for key, values in epoch_losses.items()}
+    if visitation is not None:
+        result["visitation"] = visitation.report()
+    return result
 
 # normalize data
 def get_data_stats(data):

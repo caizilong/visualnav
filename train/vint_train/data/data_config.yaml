@@ -50,9 +50,6 @@ carla_intvns:
 carla_cil:
   metric_waypoint_spacing: 1.27
 
-carla_intvns:
-  metric_waypoint_spacing: 1.39
-
 carla:
   metric_waypoint_spacing: 1.59
   image_path_func: get_image_path

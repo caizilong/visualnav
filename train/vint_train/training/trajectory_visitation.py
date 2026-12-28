@@ -7,30 +7,38 @@ from torch.nn import functional as F
 from vint_train.data.trajectory_regions import metric_visitation_histograms
 
 
-def visitation_targets(batch, config, device=None):
+def visitation_targets(batch, config, device=None, *, goal_mask=None):
     """Return [B,S,R] normalized histograms, valid samples and waypoint counts.
 
-    Construct on CPU in float64 in both denominator and loss paths. No geometry
-    labels are loaded; only the already-existing action target/mask are read.
-    Exclude stationary points (undefined bearing), negative/mined goals and all
-    other action-invalid samples. Repeated nonstationary points retain their
-    time weight. Unknown, occupied and free are not target classes.
+    Both loss and denominator use the same sampled goal mask. A visible goal
+    must not end before the auxiliary horizon. Hidden goals describe the
+    demonstration independent of its goal. Both require a valid action.
+    Legacy configurations read their labels from the action target as before.
     """
-    definition = config["spatial_bottleneck"]["discretization"]
-    actions = batch[2].detach().to(device="cpu", dtype=torch.float64)
+    spatial = config["spatial_bottleneck"]
+    definition = spatial["discretization"]
     selected = batch[6].detach().to(device="cpu") > 0
-    if actions.ndim != 3 or actions.shape[-1] != 2 or selected.shape != (len(actions),):
-        raise ValueError("SPATIAL_BOTTLENECK expects XY action targets [B,H,2] and action_mask [B]")
-    if not torch.isfinite(actions[selected]).all():
-        raise ValueError("SPATIAL_BOTTLENECK valid action targets must be finite")
-    scale = float(config["action_scale_m"])
-    if not math.isfinite(scale) or scale <= 0:
-        raise ValueError("SPATIAL_BOTTLENECK action_scale_m must be finite and positive")
-    # This trainer supplies a single manifest scale and dataset_index=0. Fail
-    # instead of silently applying that scale to a heterogeneous dataset batch.
-    if batch[5] is not None and (batch[5] != 0).any():
-        raise ValueError("SPATIAL_BOTTLENECK expects the single-manifest dataset_index=0 scale contract")
-    points = torch.where(selected[:, None, None], actions, torch.zeros_like(actions)) * scale
+    if "visitation_horizon_steps" in spatial:
+        horizon = spatial["visitation_horizon_steps"]
+        if goal_mask is None or not hasattr(batch, "visit_xy_m"):
+            raise ValueError("Independent visitation requires a goal_mask and metric visit_xy_m labels")
+        points = batch.visit_xy_m.detach().to(device="cpu", dtype=torch.float64)
+        complete = batch.visit_complete.detach().cpu()
+        masked = goal_mask.detach().cpu()
+        distance = batch[3].detach().cpu()
+        if (points.shape != (len(selected), horizon, 2) or complete.dtype != torch.bool
+                or any(t.shape != (len(selected),) for t in (selected, complete, masked, distance))
+                or not ((masked == 0) | (masked == 1)).all()):
+            raise ValueError("Expected metric visit_xy_m [B,H,2], boolean completeness and binary goal masks [B]")
+        selected &= complete & (masked.bool() | (distance >= horizon))
+    else:
+        if hasattr(batch, "visit_xy_m"):
+            raise ValueError("Missing visitation_horizon_steps for independent labels")
+        actions = batch[2].detach().to(device="cpu", dtype=torch.float64)
+        if actions.ndim != 3 or actions.shape[-1] != 2 or selected.shape != (len(actions),):
+            raise ValueError("SPATIAL_BOTTLENECK expects XY action targets [B,H,2] and action_mask [B]")
+        points = actions * float(config["action_scale_m"])
+    points = torch.where(selected[:, None, None], points, torch.zeros_like(points))
     histogram, counts = metric_visitation_histograms(points.numpy(), definition)
     target, count = torch.from_numpy(histogram).float(), torch.from_numpy(counts)
     valid = selected & (count > 0)
@@ -130,6 +138,9 @@ class VisitationMetrics:
                 "mean_predicted_mass_flat": (self.predicted_mass / count).tolist() if count else None}
         if self.prior is not None:
             result["train_prior"] = self.prior.report()
+            result["cross_entropy_gain_over_train_prior"] = (
+                result["train_prior"]["cross_entropy"] - means["cross_entropy"]
+                if count and count == self.prior.scored_samples else None)
         if self.permuted is not None:
             original, permuted = self.paired_original.report(), self.permuted.report()
             comparable = (original["scored_samples"] > 0 and original["nonfinite_prediction_samples"] == 0

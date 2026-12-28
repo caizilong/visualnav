@@ -176,6 +176,7 @@ def train_eval_loop_nomad(
     eval_fraction: float = 0.25,
     eval_freq: int = 1,
     resume_checkpoint: Optional[dict] = None,
+    visitation_config: Optional[dict] = None,
 ):
     """
     Train and evaluate the model for several epochs (vint or gnm models)
@@ -235,6 +236,7 @@ def train_eval_loop_nomad(
                 num_images_log=num_images_log,
                 use_wandb=use_wandb,
                 alpha=alpha,
+                visitation_config=visitation_config,
             )
             metrics["train"] = train_metrics
 
@@ -261,6 +263,7 @@ def train_eval_loop_nomad(
                     wandb_log_freq=wandb_log_freq,
                     use_wandb=use_wandb,
                     eval_fraction=eval_fraction,
+                    visitation_config=visitation_config,
                 )
                 metrics[dataset_type] = eval_metrics
                 evaluation_losses.append(eval_metrics["diffusion_eval_loss (random masking)"])

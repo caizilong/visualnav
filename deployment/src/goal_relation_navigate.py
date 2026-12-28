@@ -52,7 +52,8 @@ def _run_navigation(args, model, config, topomap_root, device, ros):
                                     runtime.get("rejection_timeout_s", 2.), runtime.get("stale_timeout_s", 2.),
                                     spec["use_distance"] if enabled else False, spec["max_forward_skip"] if enabled else 0)
     directory = Path(topomap_root) / args.dir
-    paths = sorted([p for p in directory.iterdir() if p.suffix.lower() in (".jpg", ".jpeg", ".png")], key=lambda p: int(p.stem))
+    paths = sorted((p for p in directory.iterdir() if p.suffix.lower() in (".jpg", ".jpeg", ".png")
+                    and p.name != "valid_mask.png"), key=lambda p: int(p.stem))
     if [int(p.stem) for p in paths] != list(range(len(paths))) or not paths:
         raise ValueError("Topomap RGB files must have contiguous node indices starting at zero")
     goal_node = len(paths) - 1 if args.goal_node == -1 else args.goal_node
@@ -66,7 +67,11 @@ def _run_navigation(args, model, config, topomap_root, device, ros):
     for field in ("required_nodes", "broken_after"):
         if any(type(n) is not int or n not in route_nodes for n in route[field]):
             raise ValueError(f"Invalid {field} in route metadata")
-    goal_tensors = torch.stack([resize_and_aspect_crop(PILImage.open(p).convert("RGB"), config["image_size"]) for p in paths])
+    def preprocess(image):
+        return resize_and_aspect_crop(image, config["image_size"],
+                                      image_preprocessing=model._model_config.get("image_preprocessing"))
+
+    goal_tensors = torch.stack([preprocess(PILImage.open(p).convert("RGB")) for p in paths])
     queue = deque(maxlen=config["context_size"] + 1)
     lock = threading.RLock()
     state = {"frame_id": 0, "sampled_frame_id": 0, "last_raw_time": None,
@@ -174,7 +179,7 @@ def _run_navigation(args, model, config, topomap_root, device, ros):
                 continue
             last_processed = key
             nodes = localization_window(previous, args.radius, route_nodes, completed, route["required_nodes"])
-            obs = torch.cat([resize_and_aspect_crop(im, config["image_size"]) for im in snapshot])[None].to(device)
+            obs = torch.cat([preprocess(im) for im in snapshot])[None].to(device)
             scored = score_rgb_pairs(model, obs.repeat(len(nodes), 1, 1, 1), goal_tensors[nodes].to(device), temperature)
             distances = scored["temporal_distance"].cpu().tolist()
             prepared = prepare_route_decision(nodes, distances, args.close_threshold, route_nodes, completed,

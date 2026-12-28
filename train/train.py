@@ -1,10 +1,13 @@
-import os
-import wandb
 import argparse
+import json
+import os
+import random
+import time
+from pathlib import Path
+
+import wandb
 import numpy as np
 import yaml
-import time
-import random
 
 import torch
 import torch.nn as nn
@@ -15,11 +18,8 @@ import torch.backends.cudnn as cudnn
 from warmup_scheduler import GradualWarmupScheduler
 
 from diffusers.schedulers.scheduling_ddpm import DDPMScheduler
-from diffusers.optimization import get_scheduler
 
 from vint_train.models.factory import build_model
-
-
 from vint_train.data.vint_dataset import ViNT_Dataset
 from vint_train.training.train_eval_loop import (
     train_eval_loop,
@@ -28,15 +28,37 @@ from vint_train.training.train_eval_loop import (
 )
 
 
+def prepare_visitation(config, dataset):
+    """Fit spatial targets on the selected ViNT training trajectories only."""
+    from vint_train.data.trajectory_regions import fit_vint_region_statistics
+
+    spatial = config["spatial_bottleneck"]
+    coefficient = float(spatial.get("lambda_visitation", .1))
+    if not np.isfinite(coefficient) or coefficient < 0 or (not coefficient and spatial.get("mode") == "auxiliary"):
+        raise ValueError("Use a positive lambda_visitation for supervision, or zero for tokens_only")
+    stats = fit_vint_region_statistics(dataset, config)
+    path = Path(config["project_folder"]) / "trajectory_region_statistics.json"
+    path.write_text(json.dumps(stats, indent=2, allow_nan=False) + "\n")
+    spatial.update(discretization=stats["definition"], lambda_visitation=coefficient,
+                   visitation_head_trained=coefficient > 0)
+    if coefficient:
+        return {"spatial_bottleneck": spatial,
+                "action_scale_m": dataset.data_config["metric_waypoint_spacing"] * dataset.waypoint_spacing}
+
+
 def main(config):
     if config.get("training_profile") == "simulation_scratch":
         from vint_train.training.simulation_train import run_simulation_scratch
         return run_simulation_scratch(config)
-    if any(config.get(module, {}).get("enabled", False)
-           for module in ("spatial_bottleneck", "goal_relation")):
-        raise ValueError("The spatial bottleneck and goal relation modules require simulation_scratch")
-    assert config["distance"]["min_dist_cat"] < config["distance"]["max_dist_cat"]
-    assert config["action"]["min_dist_cat"] < config["action"]["max_dist_cat"]
+    if config.get("goal_relation", {}).get("enabled"):
+        raise ValueError("Goal relation training requires labeled simulation data")
+    spatial_enabled = config.get("spatial_bottleneck", {}).get("enabled", False)
+    if spatial_enabled and (len(config["datasets"]) != 1 or not config["normalize"] or config["learn_angle"]):
+        raise ValueError("Spatial training requires one dataset with normalized XY actions")
+    if not config["distance"]["min_dist_cat"] < config["distance"]["max_dist_cat"]:
+        raise ValueError("Invalid goal distance range")
+    if config["action"]["min_dist_cat"] >= min(config["action"]["max_dist_cat"] - 1, config["distance"]["max_dist_cat"]):
+        raise ValueError("No goal distance can satisfy the strict action distance bounds")
 
     if torch.cuda.is_available():
         os.environ["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
@@ -63,62 +85,46 @@ def main(config):
         cudnn.deterministic = True
 
     cudnn.benchmark = True  # good if input sizes don't vary
-    transform = ([
-        transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]),
-    ])
-    transform = transforms.Compose(transform)
+    transform = transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225])
 
     # Load the data
     train_dataset = []
     test_dataloaders = {}
 
-    if "context_type" not in config:
-        config["context_type"] = "temporal"
-
-    if "clip_goals" not in config:
-        config["clip_goals"] = False
-
-    for dataset_name in config["datasets"]:
-        data_config = config["datasets"][dataset_name]
-        if "negative_mining" not in data_config:
-            data_config["negative_mining"] = True
-        if "goals_per_obs" not in data_config:
-            data_config["goals_per_obs"] = 1
-        if "end_slack" not in data_config:
-            data_config["end_slack"] = 0
-        if "waypoint_spacing" not in data_config:
-            data_config["waypoint_spacing"] = 1
-
+    for dataset_name, data_config in config["datasets"].items():
         for data_split_type in ["train", "test"]:
-            if data_split_type in data_config:
-                    dataset = ViNT_Dataset(
-                        data_folder=data_config["data_folder"],
-                        data_split_folder=data_config[data_split_type],
-                        dataset_name=dataset_name,
-                        image_size=config["image_size"],
-                        waypoint_spacing=data_config["waypoint_spacing"],
-                        min_dist_cat=config["distance"]["min_dist_cat"],
-                        max_dist_cat=config["distance"]["max_dist_cat"],
-                        min_action_distance=config["action"]["min_dist_cat"],
-                        max_action_distance=config["action"]["max_dist_cat"],
-                        negative_mining=data_config["negative_mining"],
-                        len_traj_pred=config["len_traj_pred"],
-                        learn_angle=config["learn_angle"],
-                        context_size=config["context_size"],
-                        context_type=config["context_type"],
-                        end_slack=data_config["end_slack"],
-                        goals_per_obs=data_config["goals_per_obs"],
-                        normalize=config["normalize"],
-                        goal_type=config["goal_type"],
-                    )
-                    if data_split_type == "train":
-                        train_dataset.append(dataset)
-                    else:
-                        dataset_type = f"{dataset_name}_{data_split_type}"
-                        if dataset_type not in test_dataloaders:
-                            test_dataloaders[dataset_type] = {}
-                        test_dataloaders[dataset_type] = dataset
+            if data_split_type not in data_config:
+                continue
+            dataset = ViNT_Dataset(
+                # Image caches use the full path as the LMDB key.
+                data_folder=os.path.abspath(data_config["data_folder"]),
+                data_split_folder=data_config[data_split_type],
+                dataset_name=dataset_name,
+                image_size=config["image_size"],
+                image_preprocessing=config.get("image_preprocessing"),
+                waypoint_spacing=data_config.get("waypoint_spacing", 1),
+                min_dist_cat=config["distance"]["min_dist_cat"],
+                max_dist_cat=config["distance"]["max_dist_cat"],
+                min_action_distance=config["action"]["min_dist_cat"],
+                max_action_distance=config["action"]["max_dist_cat"],
+                negative_mining=data_config.get("negative_mining", True),
+                len_traj_pred=config["len_traj_pred"],
+                visitation_horizon_steps=(config["spatial_bottleneck"].get("visitation_horizon_steps")
+                                          if spatial_enabled else None),
+                learn_angle=config["learn_angle"],
+                context_size=config["context_size"],
+                context_type=config["context_type"],
+                end_slack=data_config.get("end_slack", 0),
+                goals_per_obs=data_config.get("goals_per_obs", 1),
+                normalize=config["normalize"],
+                goal_type=config["goal_type"],
+            )
+            if data_split_type == "train":
+                train_dataset.append(dataset)
+            else:
+                test_dataloaders[f"{dataset_name}_{data_split_type}"] = dataset
 
+    visitation_config = prepare_visitation(config, train_dataset[0]) if spatial_enabled else None
     # combine all the datasets from different robots
     train_dataset = ConcatDataset(train_dataset)
 
@@ -131,8 +137,7 @@ def main(config):
         persistent_workers=config["num_workers"] > 0,
     )
 
-    if "eval_batch_size" not in config:
-        config["eval_batch_size"] = config["batch_size"]
+    config.setdefault("eval_batch_size", config["batch_size"])
 
     print(f"Batch sizes: train={config['batch_size']}, eval={config['eval_batch_size']}")
 
@@ -148,6 +153,7 @@ def main(config):
     # Training and deployment must construct exactly the same architecture.
     model = build_model(config)
     if config["model_type"] == "nomad":
+        (Path(config["project_folder"]) / "resolved_config.yaml").write_text(yaml.safe_dump(config, sort_keys=False))
         noise_scheduler = DDPMScheduler(
             num_train_timesteps=config["num_diffusion_iters"],
             beta_schedule="squaredcos_cap_v2",
@@ -287,6 +293,7 @@ def main(config):
             eval_fraction=config["eval_fraction"],
             eval_freq=config["eval_freq"],
             resume_checkpoint=resume_checkpoint,
+            visitation_config=visitation_config,
         )
 
     print("FINISHED TRAINING")
@@ -303,8 +310,9 @@ if __name__ == "__main__":
         "-c",
         default="config/vint.yaml",
         type=str,
-        help="Path to the config file in train_config folder",
+        help="Path to the training YAML file",
     )
+    parser.add_argument("--dataset", help="Train on one named ViNT dataset, optionally with spatial supervision")
     parser.add_argument("--ablation", choices=("baseline", "r_only", "r_d"),
                         help="Select the goal relation variant (baseline, reachability only, "
                              "or reachability with path length)")
@@ -315,18 +323,19 @@ if __name__ == "__main__":
     parser.add_argument("--resume", help="Resume a matching full v2 scratch checkpoint at its next epoch")
     args = parser.parse_args()
 
-    with open("config/defaults.yaml", "r") as f:
-        default_config = yaml.safe_load(f)
-
-    config = default_config
-
-    with open(args.config, "r") as f:
-        user_config = yaml.safe_load(f)
-
-    config.update(user_config)
+    config = yaml.safe_load(Path("config/defaults.yaml").read_text())
+    config.update(yaml.safe_load(Path(args.config).read_text()))
 
     simulation_settings = config.pop("simulation_training", None)
-    if simulation_settings is not None and (
+    if args.dataset:
+        if args.dataset not in config["datasets"]:
+            parser.error(f"Unknown dataset {args.dataset!r} in {args.config}")
+        if config.get("training_profile") == "simulation_scratch":
+            parser.error("--dataset selects native ViNT data and cannot be used with simulation_scratch")
+        config["datasets"] = {args.dataset: config["datasets"][args.dataset]}
+        config.pop("simulation", None)
+        config["run_name"] += "_" + args.dataset
+    elif simulation_settings is not None and (
         config.get("training_profile") == "simulation_scratch"
         or args.ablation or args.spatial_bottleneck_mode or args.resume
         or any(config.get(module, {}).get("enabled", False)
@@ -335,9 +344,8 @@ if __name__ == "__main__":
         config.update(simulation_settings)
         config["training_profile"] = "simulation_scratch"
 
-    if args.ablation or args.resume or args.spatial_bottleneck_mode:
-        if config.get("training_profile") != "simulation_scratch":
-            parser.error("--ablation, --spatial-bottleneck-mode and --resume require training_profile: simulation_scratch")
+    if (args.ablation or args.resume) and config.get("training_profile") != "simulation_scratch":
+        parser.error("--ablation and --resume require training_profile: simulation_scratch")
     if args.ablation:
         relation = config.setdefault("goal_relation", {})
         relation["enabled"] = args.ablation != "baseline"
@@ -365,18 +373,11 @@ if __name__ == "__main__":
     config["project_folder"] = os.path.join(
         "logs", config["project_name"], config["run_name"]
     )
-    os.makedirs(
-        config[
-            "project_folder"
-        ],  # should error if dir already exists to avoid overwriting and old project
-    )
+    os.makedirs(config["project_folder"])
 
     if config["use_wandb"]:
         wandb.login()
-        wandb.init(
-            project=config["project_name"],
-            entity="coisinic243-beijing-university-of-technology", # TODO: change this to your wandb entity
-        )
+        wandb.init(project=config["project_name"])
         wandb.save(args.config, policy="now")  # save the config file
         wandb.run.name = config["run_name"]
         # update the wandb args with the training configurations

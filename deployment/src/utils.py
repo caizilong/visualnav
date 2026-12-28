@@ -19,8 +19,9 @@ def to_numpy(tensor):
     return tensor.cpu().detach().numpy()
 
 
-def transform_images(pil_imgs: List[PILImage.Image], image_size: List[int], center_crop: bool = False) -> torch.Tensor:
-    """Normalize and stack images; center_crop=True uses training's 4:3 crop/resize."""
+def transform_images(pil_imgs: List[PILImage.Image], image_size: List[int], center_crop: bool = False,
+                     *, image_preprocessing=None) -> torch.Tensor:
+    """Apply the model's RGB preprocessing, then normalize and stack observations."""
     normalize = transforms.Normalize(
         mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]
     )
@@ -28,8 +29,8 @@ def transform_images(pil_imgs: List[PILImage.Image], image_size: List[int], cent
         pil_imgs = [pil_imgs]
     transf_imgs = []
     for pil_img in pil_imgs:
-        if center_crop:
-            image_tensor = resize_and_aspect_crop(pil_img, image_size)
+        if center_crop or image_preprocessing is not None:
+            image_tensor = resize_and_aspect_crop(pil_img, image_size, image_preprocessing=image_preprocessing)
         else:
             image_tensor = TF.to_tensor(pil_img.resize(image_size))
         transf_img = normalize(image_tensor)

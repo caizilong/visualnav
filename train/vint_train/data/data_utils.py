@@ -10,6 +10,8 @@ import torch.nn.functional as F
 import io
 from typing import Union
 
+from vint_train.data.image_preprocessing import fisheye_letterbox, validate_image_preprocessing
+
 VISUALIZATION_IMAGE_SIZE = (160, 120)
 IMAGE_ASPECT_RATIO = (
     4 / 3
@@ -121,16 +123,20 @@ def transform_images(
 
 
 def resize_and_aspect_crop(
-    img: Image.Image, image_resize_size: Tuple[int, int], aspect_ratio: float = IMAGE_ASPECT_RATIO
+    img: Image.Image, image_resize_size: Tuple[int, int], aspect_ratio: float = IMAGE_ASPECT_RATIO,
+    *, image_preprocessing=None,
 ):
-    """Center crop to 4:3 by default, resize (width, height), and tensorize."""
+    """Use the model's RGB mode, defaulting to the original 4:3 crop."""
+    if validate_image_preprocessing(image_preprocessing) is not None:
+        return TF.to_tensor(fisheye_letterbox(img, image_resize_size))
     img = center_crop_to_aspect_ratio(img, aspect_ratio)
     img = img.resize(image_resize_size, resample=Image.BICUBIC)
     resize_img = TF.to_tensor(img)
     return resize_img
 
 
-def img_path_to_data(path: Union[str, io.BytesIO], image_resize_size: Tuple[int, int]) -> torch.Tensor:
+def img_path_to_data(path: Union[str, io.BytesIO], image_resize_size: Tuple[int, int],
+                     *, image_preprocessing=None) -> torch.Tensor:
     """
     Load an image from a path and transform it
     Args:
@@ -139,6 +145,6 @@ def img_path_to_data(path: Union[str, io.BytesIO], image_resize_size: Tuple[int,
     Returns:
         torch.Tensor: resized image as tensor
     """
-    # return transform_images(Image.open(path), transform, image_resize_size, aspect_ratio)
-    return resize_and_aspect_crop(Image.open(path), image_resize_size)    
+    with Image.open(path) as image:
+        return resize_and_aspect_crop(image, image_resize_size, image_preprocessing=image_preprocessing)
 

@@ -13,7 +13,7 @@ import torch
 from torch.utils.data import DataLoader
 
 from vint_train.inference.rgb_policy import make_noise_scheduler
-from vint_train.models.action_codec import normalize_actions, validate_action_stats
+from vint_train.models.action_codec import normalize_actions
 from vint_train.models.memory_policy import apply_memory, encode_window, load_baseline, save_memory
 from vint_train.models.nomad.spatiotemporal_memory import SpatioTemporalMemory
 
@@ -148,7 +148,6 @@ def train_memory(model, memory, train_loader, *, validation_loader=None, output_
     model.eval().requires_grad_(False)
     model.zero_grad(set_to_none=True)
     memory.to(device)
-    validate_action_stats(model._model_config["action_stats"])
     scheduler = make_noise_scheduler(model._model_config)
     optimizer = torch.optim.AdamW(memory.parameters(), lr=lr, weight_decay=weight_decay)
     history = []
@@ -203,6 +202,7 @@ def _dataset(model, args, split):
     stride = c["observation_stride"]
     dataset = ViNT_Dataset(
         data_folder=str(args.data_root.resolve()), data_split_folder=str(split), dataset_name="memory",
+        image_preprocessing=c.get("image_preprocessing"),
         image_size=c["image_size"], waypoint_spacing=stride, min_dist_cat=0, max_dist_cat=limit,
         min_action_distance=lower, max_action_distance=upper, negative_mining=True,
         len_traj_pred=c["len_traj_pred"], learn_angle=False, context_size=c["context_size"],

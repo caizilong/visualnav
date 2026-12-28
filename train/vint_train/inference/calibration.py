@@ -33,6 +33,8 @@ def load_calibration(path, model, config):
         # with a binding that distinguishes auxiliary vs bottleneck semantics.
         if model._model_config.get("spatial_bottleneck", {}).get("enabled"):
             raise ValueError("SPATIAL_BOTTLENECK+GOAL_RELATION requires a schema 2 calibration; recalibrate this checkpoint")
+        if model._model_config.get("image_preprocessing") is not None:
+            raise ValueError("Versioned image_preprocessing requires a schema 2 calibration")
         expected.pop("model_config_sha256")
     for key, value in expected.items():
         if artifact.get(key) != value:

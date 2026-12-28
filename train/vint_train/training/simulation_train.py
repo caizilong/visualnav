@@ -12,7 +12,7 @@ from pathlib import Path
 import numpy as np
 import torch
 import yaml
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, Subset
 from diffusers.training_utils import EMAModel
 
 from vint_train.data.simulation import load_manifest, load_action_statistics
@@ -63,6 +63,28 @@ def loader_for(dataset, batch_size, workers, seed, shuffle=True):
                       generator=generator, pin_memory=torch.cuda.is_available())
 
 
+def balanced_relation_indices(rows, seed):
+    """One shuffled training cycle. Every known pair occurs at least once."""
+    codes = getattr(rows, "label_codes", None)
+    if codes is None:
+        codes = np.array([3 if row["reachable"] is None else 1 if row["reachable"]
+                          else 2 if row.get("hard_negative") else 0 for row in rows], dtype=np.uint8)
+    easy, positive, hard = [np.flatnonzero(codes == k) for k in range(3)]
+    if not len(hard) or not len(positive):
+        raise ValueError("Balanced training requires positive and certified hard negative pairs")
+    n = max(len(positive), len(easy) + len(hard), (5 * len(easy) + 3) // 4)
+    h = max((n + 4) // 5, round(n * len(hard) / (len(hard) + len(easy))))
+    rng = np.random.default_rng(seed)
+    def draw(pool, size):
+        if not size:
+            return pool[:0]
+        return np.concatenate([rng.permutation(pool) for _ in range((size + len(pool) - 1) // len(pool))])[:size]
+    neg = rng.permutation(np.concatenate([draw(hard, h), draw(easy, n - h)]))
+    pos = draw(positive, n)
+    swap = rng.integers(0, 2, n, dtype=np.uint8).astype(bool)
+    return np.column_stack([np.where(swap, pos, neg), np.where(swap, neg, pos)]).reshape(-1)
+
+
 class RelationStream:
     def __init__(self, dataset, config, epoch):
         self.dataset, self.config, self.epoch = dataset, config, epoch
@@ -71,8 +93,23 @@ class RelationStream:
 
     def next(self):
         if self.iterator is None:
-            self.iterator = iter(loader_for(self.dataset, self.config["relation_batch_size"],
-                                 self.config["num_workers"], stream_seed(self.config["seed"], self.epoch, "relation", self.cycle)))
+            seed = stream_seed(self.config["seed"], self.epoch, "relation", self.cycle)
+            data = self.dataset
+            balanced = getattr(data, "balanced_training", False)
+            if getattr(data, "turn_index", None) is not None:
+                from vint_train.data.turn_sampling import direction_indices
+                if self.cycle:
+                    raise RuntimeError("Directional sampling epoch exhausted prematurely")
+                ids = direction_indices(data.rows.label_codes, data.turn_index,
+                                        data.relation_epoch_size, seed,
+                                        self.config["training_turn_sampling"])
+                sides = data.turn_index[np.isin(data.turn_index[:, 0], ids), 1]
+                self.direction_counts = dict(left=int((sides == 1).sum()), right=int((sides == -1).sum()))
+                data = Subset(data, ids)
+            elif balanced:
+                data = Subset(data, balanced_relation_indices(data.rows, seed))
+            self.iterator = iter(loader_for(data, self.config["relation_batch_size"],
+                                             self.config["num_workers"], seed, shuffle=not balanced))
         try:
             batch = next(self.iterator)
         except StopIteration:
@@ -92,9 +129,12 @@ def build_action_dataset(bundle, split, config):
     split_dir.mkdir(parents=True, exist_ok=True)
     (split_dir / "traj_names.txt").write_text("\n".join(r["name"] for r in records) + "\n")
     spacing = bundle["manifest"]["waypoint_spacing"]
+    spatial = config.get("spatial_bottleneck", {})
     return ViNT_Dataset(
         data_folder=str(bundle["root"]), data_split_folder=str(split_dir), dataset_name="simulation",
         image_size=config["image_size"], waypoint_spacing=spacing,
+        visitation_horizon_steps=spatial.get("visitation_horizon_steps") if spatial.get("enabled") else None,
+        image_preprocessing=bundle["manifest"].get("image_preprocessing"),
         min_dist_cat=config["distance"]["min_dist_cat"], max_dist_cat=config["distance"]["max_dist_cat"],
         min_action_distance=config["action"]["min_dist_cat"], max_action_distance=config["action"]["max_dist_cat"],
         negative_mining=True, len_traj_pred=config["len_traj_pred"], learn_angle=False,
@@ -125,9 +165,6 @@ def make_optimizer(model, config):
         groups[group].append(parameter)
     specs = [{"name": name, "params": parameters, "lr": float(config["lr"])}
              for name, parameters in groups.items() if parameters]
-    ids = [id(p) for group in specs for p in group["params"]]
-    if len(ids) != len(set(ids)) or set(ids) != {id(p) for p in model.parameters()}:
-        raise ValueError("Optimizer must cover every parameter exactly once")
     return torch.optim.AdamW(specs, weight_decay=float(config.get("weight_decay", .01)))
 
 
@@ -176,12 +213,15 @@ def train_epoch(model, ema, optimizer, scaler, noise_scheduler, action_dataset,
         relations = [relation_stream.next() for _ in window] if relation_stream else []
         masks = [(torch.rand(len(batch[0]), generator=mask_generator) < config["goal_mask_prob"]).long() for batch in window]
         denom = window_denominators(window, masks, relations, config)
-        weight = relation_weight(successful_steps, goal_relation.get("lambda_start", .1), goal_relation.get("lambda_end", 1.), goal_relation.get("warmup_steps", 500))
         weights_a = {"action": 1 - alpha, "temporal": alpha}
         if spatial_bottleneck_enabled:
             weights_a["visitation"] = spatial_bottleneck["lambda_visitation"]
-        weights_r = {"reach": weight * goal_relation.get("lambda_reach", 1.),
-                     "distance": weight * goal_relation.get("lambda_distance", 1.)}
+        weight = 0.
+        if relations:
+            weight = relation_weight(successful_steps, goal_relation.get("lambda_start", .1),
+                                     goal_relation.get("lambda_end", 1.), goal_relation.get("warmup_steps", 500))
+            weights_r = {"reach": weight * goal_relation.get("lambda_reach", 1.),
+                         "distance": weight * goal_relation.get("lambda_distance", 1.)}
         totals["windows"] += 1
         totals["action_samples"] += denom["action_samples"]
         totals["action_supervised_samples"] += denom["action_count"]
@@ -229,13 +269,18 @@ def train_epoch(model, ema, optimizer, scaler, noise_scheduler, action_dataset,
                   "lambda_goal_relation": weight, "window_denominators": denom,
                   "losses": {k: sums_cpu[k] / denom[k] if denom[k] else None for k in sums_cpu},
                   "objective": objective, "learning_rates": {g["name"]: g["lr"] for g in optimizer.param_groups}}
+        if relations and not weights_r["distance"]:
+            record["losses"]["distance"] = None
         if spatial_bottleneck_enabled:
             record["lambda_visitation"] = spatial_bottleneck["lambda_visitation"]
             record["visitation_head_trained"] = spatial_bottleneck["visitation_head_trained"]
             if not spatial_bottleneck["visitation_head_trained"]:
                 record["losses"]["visitation"] = None
         if backward_count:
-            did_update, norm = optimizer_update(model, optimizer, scaler, config["max_norm"])
+            grad_log = {} if config.get("log_grad_norms") else None
+            did_update, norm = optimizer_update(model, optimizer, scaler, config["max_norm"], grad_log=grad_log)
+            if grad_log is not None:
+                record["grad_norms_before_clip"] = grad_log
             record.update(did_update=did_update, grad_norm_before_clip=norm, amp_scale=scaler.get_scale())
             if did_update:
                 successful_steps += 1
@@ -258,6 +303,8 @@ def train_epoch(model, ema, optimizer, scaler, noise_scheduler, action_dataset,
     optimizer.zero_grad(set_to_none=True)
     totals["mean_successful_window_objective"] = float(np.mean(objectives)) if objectives else None
     totals["relation_cycles_restarted"] = relation_stream.cycle if relation_stream else 0
+    if hasattr(relation_stream, "direction_counts"):
+        totals["sampled_side_positives"] = relation_stream.direction_counts
     totals["relation_repeated_samples"] = max(0, totals["relation_samples"] - len(relation_dataset)) if relation_dataset is not None else 0
     totals["goal_relation_valid_ratio"] = ((totals["goal_relation_positive_count"] + totals["goal_relation_negative_count"]) / totals["relation_samples"] if totals["relation_samples"] else None)
     if visitation is not None:
@@ -280,6 +327,18 @@ def collect_relations(model, dataset, config, device):
     return result
 
 
+def action_sample_metrics(samples, target):
+    """One value per valid anchor, with action errors in the current rear axle frame."""
+    error = samples - target[:, None]
+    distances = error.norm(dim=-1)
+    ade, fde = distances.mean(dim=-1), distances[..., -1]
+    spread = (samples - samples.mean(dim=1, keepdim=True)).norm(dim=-1)
+    return {"mean_ADE_m": ade.mean(dim=1), "min_ADE_m": ade.min(dim=1).values,
+            "mean_FDE_m": fde.mean(dim=1), "min_FDE_m": fde.min(dim=1).values,
+            "lateral_MAE_m": error[..., 1].abs().mean(dim=(1, 2)),
+            "sample_spread_m": spread.mean(dim=(1, 2))}
+
+
 @torch.no_grad()
 def evaluate(model, action_dataset, relation_dataset, config, device, epoch):
     model.eval()
@@ -290,13 +349,16 @@ def evaluate(model, action_dataset, relation_dataset, config, device, epoch):
         seed_all(stream_seed(config["seed"], epoch, "evaluation"))
         if action_dataset is not None:
             scheduler = make_noise_scheduler(config)
+            limit = config.get("eval_sampling_batches", 1)
+            if type(limit) is not int or limit < -1:
+                raise ValueError("eval_sampling_batches must be -1 for all batches or a nonnegative integer")
             for mode in ("random", "goal", "goal_free"):
                 # Keep NumPy goal sampling identical across the three modes.
                 seed_all(stream_seed(config["seed"], epoch, "eval_action"))
                 mask_generator = torch.Generator().manual_seed(stream_seed(config["seed"], epoch, "eval_mask"))
                 diffusion_streams = DiffusionStreams(config["seed"], epoch, device, namespace="evaluation")
                 numerator_a = numerator_t = denominator_a = denominator_t = 0.0
-                sampler_metrics = []
+                sampler_sums, sampler_count = {}, 0
                 spatial_bottleneck = config.get("spatial_bottleneck", {})
                 visitation = (VisitationMetrics(spatial_bottleneck.get("visitation_head_trained", False), spatial_bottleneck.get("prior_probability"),
                               token_permutation=spatial_bottleneck.get("visitation_head_trained", False)
@@ -313,22 +375,23 @@ def evaluate(model, action_dataset, relation_dataset, config, device, epoch):
                     numerator_t += float(sums["temporal"])
                     denominator_a += denom["action"]
                     denominator_t += denom["temporal"]
-                    if mode != "random" and index < config.get("eval_sampling_batches", 1) and (batch[6] > 0).any():
+                    if mode != "random" and (limit == -1 or index < limit) and (batch[6] > 0).any():
                         valid = batch[6] > 0
                         condition = model("vision_encoder", obs_img=normalize_rgb(batch[0][valid].to(device)),
                                           goal_img=normalize_rgb(batch[1][valid].to(device)), input_goal_mask=masks[valid].to(device))
                         with branch_rng(stream_seed(config["seed"], epoch, "eval_sampler", index), device):
                             samples = sample_conditioned_actions(model, condition, config, config.get("eval_action_samples", 4))
                         target = batch[2][valid].to(device) * config["action_scale_m"]
-                        ade = (samples - target[:, None]).norm(dim=-1).mean(dim=-1)
-                        sampler_metrics.append({"mean_ADE_m": float(ade.mean()), "min_ADE_m": float(ade.min(dim=1).values.mean()),
-                                                "sample_spread_m": float((samples - samples.mean(dim=1, keepdim=True)).norm(dim=-1).mean())})
+                        for key, values in action_sample_metrics(samples, target).items():
+                            sampler_sums[key] = sampler_sums.get(key, 0.) + float(values.double().sum())
+                        sampler_count += len(target)
                 result[mode] = {"diffusion_loss": numerator_a / denominator_a if denominator_a else None,
                                 "temporal_loss": numerator_t / denominator_t if denominator_t and mode != "goal_free" else None}
                 if visitation is not None:
                     result[mode]["visitation"] = visitation.report()
-                if sampler_metrics:
-                    result[mode].update({key: float(np.mean([m[key] for m in sampler_metrics])) for key in sampler_metrics[0]})
+                if mode != "random":
+                    result[mode]["sampled_action_windows"] = sampler_count
+                    result[mode].update({key: value / sampler_count for key, value in sampler_sums.items()})
         if relation_dataset is not None and len(relation_dataset):
             collected = collect_relations(model, relation_dataset, config, device)
             valid = np.array(collected["reach_valid"], bool)
@@ -338,7 +401,8 @@ def evaluate(model, action_dataset, relation_dataset, config, device, epoch):
     return result
 
 
-def run_simulation_scratch(config):
+def run_simulation_scratch(config, *, stop_after_epoch=None, validation_fn=None):
+    """An optional one-based stop boundary never shortens the LR schedule."""
     config = copy.deepcopy(config)
     if config.get("load_run") or config.get("pretrained_checkpoint") or config.get("init_from"):
         raise ValueError("simulation_scratch requires random initialization or a complete v2 resume checkpoint")
@@ -377,7 +441,7 @@ def run_simulation_scratch(config):
         bounds = config[key]
         if any(type(bounds[x]) is not int for x in (lo, hi)) or not 0 <= bounds[lo] <= bounds[hi]:
             raise ValueError(f"Invalid nonnegative integer {key} bounds")
-    if config["distance"]["max_dist_cat"] < max(1, config["action"]["min_dist_cat"]):
+    if config["action"]["min_dist_cat"] >= min(config["action"]["max_dist_cat"] - 1, config["distance"]["max_dist_cat"]):
         raise ValueError("Action supervision is impossible with these distance/action bounds")
     if config.get("datasets"):
         raise ValueError("For simulation_scratch, clear datasets and set simulation.manifest")
@@ -392,10 +456,16 @@ def run_simulation_scratch(config):
         raise ValueError("FP16 AMP requires CUDA; set amp=false for CPU checks")
     if device.type == "cuda":
         torch.cuda.set_device(device)
-    seed_all(config["seed"])
     torch.backends.cudnn.benchmark = False
     torch.backends.cudnn.deterministic = True
     bundle = load_manifest(config["simulation"]["manifest"], config["context_size"])
+    if config.get("expected_fingerprint", bundle["fingerprint"]) != bundle["fingerprint"]:
+        raise ValueError("The actual training split or label files changed")
+    preprocessing = bundle["manifest"].get("image_preprocessing")
+    if "image_preprocessing" in config and config["image_preprocessing"] != preprocessing:
+        raise ValueError("image_preprocessing differs from the simulation manifest")
+    if preprocessing is not None:
+        config["image_preprocessing"] = preprocessing
     stats = load_action_statistics(config["simulation"]["action_statistics"], bundle, config["context_size"], config["len_traj_pred"])
     config["action_stats"] = validate_action_stats(stats["action_stats"])
     config["action_scale_m"] = bundle["manifest"]["action_scale_m"]
@@ -435,11 +505,15 @@ def run_simulation_scratch(config):
         if goal_relation.get("lambda_distance", 1.) == 0 and goal_relation.get("selector", {}).get("use_distance", True):
             raise ValueError("R-only training must disable distance-based selection")
         rows = bundle["relations"]["train"]
-        if not rows or not any(row["reachable"] is not None for row in rows):
-            raise ValueError("GOAL_RELATION training requires known relation labels")
-        if {row["reachable"] for row in rows if row["reachable"] is not None} != {0, 1}:
+        if hasattr(rows, "label_codes"):
+            both = np.any(rows.label_codes == 1) and np.any((rows.label_codes == 0) | (rows.label_codes == 2))
+            distances = rows.distance_count > 0
+        else:
+            both = {row["reachable"] for row in rows if row["reachable"] is not None} == {0, 1}
+            distances = any(row["distance_valid"] for row in rows)
+        if not both:
             raise ValueError("GOAL_RELATION training requires both reachable and certified negative examples")
-        if config["goal_relation"].get("lambda_distance", 1.) > 0 and not any(row["distance_valid"] for row in rows):
+        if goal_relation.get("lambda_distance", 1.) > 0 and not distances:
             raise ValueError("GOAL_RELATION distance loss requires verified shortest positive paths")
     folder = Path(config["project_folder"])
     folder.mkdir(parents=True, exist_ok=True)
@@ -452,19 +526,49 @@ def run_simulation_scratch(config):
     warmup = torch.optim.lr_scheduler.LinearLR(optimizer, start_factor=.1, end_factor=1., total_iters=config["warmup_epochs"])
     cosine = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=config["epochs"] - config["warmup_epochs"])
     scheduler = torch.optim.lr_scheduler.SequentialLR(optimizer, [warmup, cosine], milestones=[config["warmup_epochs"]])
-    scaler = torch.cuda.amp.GradScaler(enabled=config["amp"])
+    scale_options = config.get("amp_scaler", {})
+    scaler = torch.cuda.amp.GradScaler(enabled=config["amp"], **scale_options)
     ema = EMAModel(model=model, power=.75)
     noise_scheduler = make_noise_scheduler(config)
     action_train = build_action_dataset(bundle, "train", config)
     action_val = build_action_dataset(bundle, "validation", config)
     if not len(action_train):
         raise ValueError("No action windows: check trajectory length, spacing and context")
-    relation_train = GoalRelationDataset(bundle["relations"]["train"], bundle["root"], config["image_size"]) if enabled else None
-    relation_val = GoalRelationDataset(bundle["relations"]["validation"], bundle["root"], config["image_size"]) if enabled else None
+    def relation_dataset(split, actions):
+        if enabled:
+            return GoalRelationDataset(bundle["relations"][split], bundle["root"], config["image_size"],
+                                       image_preprocessing=preprocessing,
+                                       action_dataset=actions if preprocessing is not None else None)
+
+    relation_train = relation_dataset("train", action_train)
+    sampling = bundle["manifest"].get("relation_sampling")
+    if relation_train is not None and sampling == "balanced_train_50_hard20_v1":
+        relation_train.balanced_training = True
+    relation_val = relation_dataset("validation", action_val)
     keys = ("seed", "epochs", "lr", "weight_decay", "scheduler", "batch_size", "relation_batch_size", "gradient_accumulation_steps",
             "amp", "activation_checkpointing", "max_norm", "warmup_epochs", "num_workers", "alpha", "goal_mask_prob",
             "distance", "action", "context_size", "len_traj_pred", "action_stats", "action_scale_m", "action_time_step_s", "observation_stride", "goal_relation")
     spec = {key: copy.deepcopy(config.get(key)) for key in keys}
+    if scale_options:
+        spec["amp_scaler"] = dict(scale_options)
+    if sampling == "balanced_train_50_hard20_v1":
+        spec["relation_sampling"] = sampling
+    if relation_train is not None and config.get("training_turn_sampling", {}).get("enabled"):
+        from vint_train.data.simulation import file_sha256
+        from vint_train.data.turn_sampling import load_turn_index
+        if sampling != "balanced_train_50_hard20_v1" or config["relation_batch_size"] % 2:
+            raise ValueError("Direction sampling requires balanced pairs and an even relation batch size")
+        turn_file = bundle["root"] / "relations/train_turns.npz"
+        relation_train.turn_index = load_turn_index(turn_file, relation_train.rows)
+        relation_train.relation_epoch_size = math.ceil(len(action_train) / config["batch_size"]) * config["relation_batch_size"]
+        spec["training_turn_sampling"] = dict(config["training_turn_sampling"], index_sha256=file_sha256(turn_file))
+        if config.get("match_relation_tail"):
+            if config["relation_batch_size"] != config["batch_size"] or len(action_train) % 2:
+                raise ValueError("Matching the last balanced batch requires equal batches and even train size")
+            relation_train.relation_epoch_size = len(action_train)
+            spec["match_relation_tail"] = True
+    if preprocessing is not None:
+        spec["image_preprocessing"] = preprocessing
     spec.update(initialization="scratch", epoch_basis="action_dataset", sampler_version=2,
                 rng_protocol=RNG_PROTOCOL,
                 normalization="window_sums; nomad_count+0.01B; relation_valid_count", lr_start_factor=.1)
@@ -501,25 +605,36 @@ def run_simulation_scratch(config):
             "excluding_known_unused": sum(p.numel() for n, p in model.named_parameters()
                                             if n not in set(compatibility_only + inactive_spatial_bottleneck))},
         "resume_from": config.get("resume_from"), "torch_version": torch.__version__}, indent=2))
-    for epoch in range(epoch_start, config["epochs"]):
+    end = config["epochs"] if stop_after_epoch is None else stop_after_epoch
+    if type(end) is not int or not epoch_start < end <= config["epochs"]:
+        raise ValueError("Invalid stop boundary for this training schedule")
+    for epoch in range(epoch_start, end):
         started = time.monotonic()
+        wall_start = time.time()
         if device.type == "cuda":
             torch.cuda.reset_peak_memory_stats(device)
         train_metrics, successful_steps = train_epoch(model, ema, optimizer, scaler, noise_scheduler,
             action_train, relation_train, config, device, epoch, successful_steps, folder)
-        train_metrics["wall_time_s"] = time.monotonic() - started
+        if device.type == "cuda":
+            torch.cuda.synchronize(device)
+            train_metrics["peak_cuda_reserved_bytes"] = torch.cuda.max_memory_reserved(device)
+        train_metrics.update(wall_start=wall_start, wall_end=time.time(), wall_time_s=time.monotonic() - started)
         train_metrics["peak_cuda_allocated_bytes"] = torch.cuda.max_memory_allocated(device) if device.type == "cuda" else None
-        validation = evaluate(ema.averaged_model, action_val, relation_val, config, device, epoch)
         if train_metrics["updates"]:
             scheduler.step()
-        metrics = {"epoch": epoch, "successful_steps": successful_steps, "train": train_metrics,
-                   "validation": validation, "next_lr": optimizer.param_groups[0]["lr"],
-                   "epoch_wall_time_s": time.monotonic() - started}
-        append_json(folder / "metrics.jsonl", metrics)
         saved = make_sim_checkpoint(model, ema, optimizer, scheduler, scaler, epoch, successful_steps,
                                     spec, bundle["fingerprint"], config,
                                     {"manifest": bundle["manifest"], "files": bundle["file_hashes"]})
         save_checkpoint(saved, str(folder / "checkpoint_latest.pth"))
-        if (config["checkpoint_every"] and (epoch + 1) % config["checkpoint_every"] == 0) or epoch + 1 == config["epochs"]:
+        if (config["checkpoint_every"] and (epoch + 1) % config["checkpoint_every"] == 0) or epoch + 1 == end:
             save_checkpoint(saved, str(folder / f"checkpoint_{epoch}.pth"))
+        if validation_fn is None:
+            validation = evaluate(ema.averaged_model, action_val, relation_val, config, device, epoch)
+        else:
+            with isolated_evaluation_rng(list(range(torch.cuda.device_count()))):
+                validation = validation_fn(ema.averaged_model, action_val, relation_val, config, device, epoch)
+        metrics = {"epoch": epoch, "successful_steps": successful_steps, "train": train_metrics,
+                   "validation": validation, "next_lr": optimizer.param_groups[0]["lr"],
+                   "epoch_wall_time_s": time.monotonic() - started}
+        append_json(folder / "metrics.jsonl", metrics)
         print(f"Epoch {epoch} metrics: {finite_json(metrics)}")

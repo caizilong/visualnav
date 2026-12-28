@@ -38,8 +38,8 @@ class RouteMemory:
     @torch.no_grad()
     def observe(self, rgb, *, episode_id, frame_id):
         """Write one [1,3,H,W] frame. Ignore retransmissions and out-of-order input."""
-        if self.model.training or (self.memory is not None and self.memory.training):
-            raise ValueError("Use eval() for both networks before caching projected features")
+        if self.memory is not None and self.memory.training:
+            raise ValueError("Call memory.eval() before caching projected features")
         if episode_id is None or type(frame_id) is not int:
             raise ValueError("Each sampled frame needs an episode id and an integer frame id")
         if self.episode_id != episode_id:

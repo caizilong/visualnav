@@ -78,7 +78,8 @@ def main(args):
                 last_processed = frame_id
                 started = time.monotonic()
                 with torch.no_grad():
-                    obs = transform_images(frames, config["image_size"], center_crop=True).to(device)
+                    obs = transform_images(frames, config["image_size"], center_crop=True,
+                                           image_preprocessing=canonical.get("image_preprocessing")).to(device)
                     width, height = canonical["image_size"]
                     fake_goal = torch.zeros((1, 3, height, width), device=device)
                     condition = model("vision_encoder", obs_img=obs, goal_img=fake_goal,

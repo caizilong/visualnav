@@ -31,7 +31,8 @@ def main():
     output = Path(destination)
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(json.dumps(statistics, indent=2, allow_nan=False) + "\n")
-    print(f"Wrote SPATIAL_BOTTLENECK schema 2 bins and train-only prior to {output}; {statistics['reservoir_points']} sampled waypoints")
+    print(f"Wrote SPATIAL_BOTTLENECK schema {statistics['schema_version']} bins and train-only prior to {output}, "
+          f"{statistics['reservoir_points']} sampled waypoints")
 
 
 if __name__ == "__main__":

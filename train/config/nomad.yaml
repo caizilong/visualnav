@@ -63,52 +63,52 @@ learn_angle: False
 image_size: [96, 96] # width, height
 datasets:
   recon:
-    data_folder: /home/czl/visualnav/datasets/recon
-    train: /home/czl/visualnav/train/vint_train/data/data_splits/recon/train/ # path to train folder with traj_names.txt
-    test: /home/czl/visualnav/train/vint_train/data/data_splits/recon/test/ # path to test folder with traj_names.txt
+    data_folder: ../datasets/recon
+    train: vint_train/data/data_splits/recon/train/ # path to train folder with traj_names.txt
+    test: vint_train/data/data_splits/recon/test/ # path to test folder with traj_names.txt
     end_slack: 3 # because many trajectories end in collisions
     goals_per_obs: 1 # how many goals are sampled per observation
     negative_mining: True # negative mining from the ViNG paper (Shah et al.)
   go_stanford:
-    data_folder: /home/czl/visualnav/datasets/go_stanford
-    train: /home/czl/visualnav/train/vint_train/data/data_splits/go_stanford/train/
-    test: /home/czl/visualnav/train/vint_train/data/data_splits/go_stanford/test/
+    data_folder: ../datasets/go_stanford
+    train: vint_train/data/data_splits/go_stanford/train/
+    test: vint_train/data/data_splits/go_stanford/test/
     end_slack: 0
     goals_per_obs: 2 # increase dataset size
     negative_mining: True
   cory_hall:
-    data_folder: /home/czl/visualnav/datasets/cory_hall/
-    train: /home/czl/visualnav/train/vint_train/data/data_splits/cory_hall/train/
-    test: /home/czl/visualnav/train/vint_train/data/data_splits/cory_hall/test/
+    data_folder: ../datasets/cory_hall/
+    train: vint_train/data/data_splits/cory_hall/train/
+    test: vint_train/data/data_splits/cory_hall/test/
     end_slack: 3 # because many trajectories end in collisions
     goals_per_obs: 1
     negative_mining: True
   # tartan_drive:
-  #   data_folder: /home/<username>/nomad_dataset/tartan_drive/
-  #   train: /home/<username>/data_splits/tartan_drive/train/
-  #   test: /home/<username>/data_splits/tartan_drive/test/
+  #   data_folder: ../datasets/tartan_drive/
+  #   train: vint_train/data/data_splits/tartan_drive/train/
+  #   test: vint_train/data/data_splits/tartan_drive/test/
   #   end_slack: 3 # because many trajectories end in collisions
   #   goals_per_obs: 1
   #   negative_mining: True
   # sacson:
-  #   data_folder: /home/<username>/nomad_dataset/sacson/
-  #   train: /home/<username>/data_splits/sacson/train/
-  #   test: /home/<username>/data_splits/sacson/test/
+  #   data_folder: ../datasets/sacson/
+  #   train: vint_train/data/data_splits/sacson/train/
+  #   test: vint_train/data/data_splits/sacson/test/
   #   end_slack: 3 # because many trajectories end in collisions
   #   goals_per_obs: 1
   #   negative_mining: True
   # private datasets (uncomment if you have access)
   seattle:
-    data_folder: /home/czl/visualnav/datasets/seattle/
-    train: /home/czl/visualnav/train/vint_train/data/data_splits/seattle/train/
-    test: /home/czl/visualnav/train/vint_train/data/data_splits/seattle/test/
+    data_folder: ../datasets/seattle/
+    train: vint_train/data/data_splits/seattle/train/
+    test: vint_train/data/data_splits/seattle/test/
     end_slack: 0
     goals_per_obs: 1
     negative_mining: True
   scand:
-    data_folder: /home/czl/visualnav/datasets/scand/
-    train: /home/czl/visualnav/train/vint_train/data/data_splits/scand/train/
-    test: /home/czl/visualnav/train/vint_train/data/data_splits/scand/test/
+    data_folder: ../datasets/scand/
+    train: vint_train/data/data_splits/scand/train/
+    test: vint_train/data/data_splits/scand/test/
     end_slack: 0
     goals_per_obs: 1
     negative_mining: True
@@ -125,7 +125,8 @@ eval_freq: 1 # in epochs
 
 # With both modules disabled, use the datasets and training settings above.
 # Set training_profile: simulation_scratch for a baseline on exported trajectories.
-# Enabling either module or passing an ablation flag selects this profile automatically.
+# Without --dataset, enabling an extension or passing an ablation flag selects this profile.
+# --dataset go_stanford keeps native NoMaD data and supports --spatial-bottleneck-mode.
 simulation_training:
   initialization: scratch
   project_name: nomad_simulation
@@ -166,7 +167,7 @@ spatial_bottleneck:
   max_fit_points: 200000
   fit_seed: 0  # Shared across training seeds, so spatial bins remain identical.
   prior_smoothing_mass: 0.0001  # Fixed before validation; prevents log(0) for unseen bins.
-  # discretization and its statistics fingerprint are loaded from trajectory_region_statistics.
+  # Spatial bins are fitted on the selected ViNT train split or loaded from simulation statistics.
 
 goal_relation:
   enabled: false

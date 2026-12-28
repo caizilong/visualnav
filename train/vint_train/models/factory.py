@@ -11,6 +11,9 @@ def resolve_model_config(config):
     """Keep only settings that affect inference, including shape-invisible ones."""
     common = ("model_type", "context_size", "len_traj_pred", "learn_angle", "image_size")
     resolved = {key: deepcopy(config[key]) for key in common}
+    if config.get("image_preprocessing") is not None:
+        from vint_train.data.image_preprocessing import validate_image_preprocessing
+        resolved["image_preprocessing"] = validate_image_preprocessing(config["image_preprocessing"])
     size = resolved["image_size"]
     resolved["image_size"] = [size, size] if isinstance(size, int) else list(size)
     resolved.update(

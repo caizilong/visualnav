@@ -13,8 +13,7 @@ from torch.nn import functional as F
 from vint_train.data.simulation import load_manifest
 from vint_train.data.goal_relation_dataset import GoalRelationDataset
 from vint_train.models.weights import load_model
-from vint_train.inference.goal_relation_selector import (choose_subgoal, localization_window,
-                                                        prepare_route_decision, legal_candidate_nodes)
+from vint_train.inference.goal_relation_selector import choose_subgoal, localization_window, prepare_route_decision
 from vint_train.inference.calibration import load_calibration, selector_spec, calibration_binding
 from .simulation_train import collect_relations, finite_json
 from .relation_metrics import binary_metrics, choose_threshold, distance_metrics
@@ -64,17 +63,16 @@ def decision_report(rows, predictions, temperature, threshold, settings):
         if set(ordered) - set(node_to_index):
             raise ValueError("Decision group is missing localization-window candidates")
         temporal = [predictions["temporal_distance"][node_to_index[n]] for n in ordered]
-        if not np.isfinite(temporal).all():
-            raise ValueError("Non-finite temporal predictions")
         prepared = prepare_route_decision(ordered, temporal, settings["close_threshold"], context["route_nodes"],
                                           context["completed_through"], context.get("required_nodes", []), context.get("broken_after", []))
         base, completed = prepared["base_subgoal"], prepared["completed_through"]
-        legal = legal_candidate_nodes(base, completed, context["route_nodes"], context.get("required_nodes", []),
-                                      context.get("broken_after", []), settings["max_forward_skip"])
-        if set(legal) - set(node_to_index):
-            raise ValueError("Decision group is missing legal base/forward candidates")
-        candidates = [{"node_index": node, "probability": float(torch.sigmoid(torch.tensor(predictions["logit"][node_to_index[node]], dtype=torch.float64) / temperature)),
-                       "distance_m": predictions["distance_m"][node_to_index[node]]} for node in node_to_index]
+        candidates = []
+        for node, i in node_to_index.items():
+            logit = torch.tensor(predictions["logit"][i], dtype=torch.float64)
+            candidate = {"node_index": node, "probability": float(torch.sigmoid(logit / temperature))}
+            if settings["use_distance"]:
+                candidate["distance_m"] = predictions["distance_m"][i]
+            candidates.append(candidate)
         choice = choose_subgoal(candidates, base, completed, context["route_nodes"],
                                 context.get("required_nodes", []), context.get("broken_after", []), threshold,
                                 settings["use_distance"], settings["max_forward_skip"])
@@ -139,6 +137,8 @@ def main():
     if not config.get("goal_relation", {}).get("enabled"):
         raise ValueError("This model has no GOAL_RELATION head")
     bundle = load_manifest(args.manifest, config["context_size"])
+    if bundle["manifest"].get("image_preprocessing") != config.get("image_preprocessing"):
+        raise ValueError("Calibration image_preprocessing differs from the trained model")
     if bundle["manifest"]["label_definition"] != config["goal_relation"]["label_definition"]:
         raise ValueError("Calibration labels do not match the trained model")
     if bundle["fingerprint"] != saved["data_fingerprint"]:
@@ -146,13 +146,18 @@ def main():
     model = load_model(args.checkpoint, config, torch.device(args.device), use_ema=args.weights == "ema")
     settings = selector_spec(config)
     distance_head_trained = config.get("goal_relation", {}).get("lambda_distance", 1.) > 0
+    required_scores = ["logit", "temporal_distance"]
+    if settings["use_distance"]:
+        required_scores.append("distance_m")
+
     def collect(split):
         rows = bundle["relations"][split]
         if not rows:
             raise ValueError(f"No relation rows in {split}")
-        data = GoalRelationDataset(rows, bundle["root"], config["image_size"])
+        data = GoalRelationDataset(rows, bundle["root"], config["image_size"],
+                                   image_preprocessing=config.get("image_preprocessing"))
         predictions = collect_relations(model, data, config, torch.device(args.device))
-        if not all(np.isfinite(predictions[key]).all() for key in ("logit", "distance_m", "temporal_distance")):
+        if not all(np.isfinite(predictions[key]).all() for key in required_scores):
             raise ValueError("Non-finite model predictions cannot be calibrated or evaluated")
         return rows, predictions
     if args.calibration:

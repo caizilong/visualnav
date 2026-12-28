@@ -1,0 +1,106 @@
+# 在 train/ 下使用 nomad_train 环境。须先完成正式八图清单与训练统计导出。
+# python train.py --config config/sr_nomad_fisheye_v1.yaml
+# 默认从头联合训练空间瓶颈与 R/D。记忆分支后续单独使用冻结的联合模型。
+# 纯 NoMaD 对照可追加 --ablation baseline --spatial-bottleneck-mode off
+training_profile: simulation_scratch
+initialization: scratch
+project_name: sr_nomad_fisheye_v1
+run_name: nomad
+datasets: {}
+use_wandb: false
+train: true
+train_subset: 1.0
+seed: 0
+gpu_ids: [0]
+num_workers: 4
+
+simulation:
+  manifest: ../datasets/simulation/sr_nomad_fisheye_v1/manifest.json
+  action_statistics: ../datasets/simulation/sr_nomad_fisheye_v1/action_stats.json
+  trajectory_region_statistics: ../datasets/simulation/sr_nomad_fisheye_v1/trajectory_region_statistics.json
+  # 训练器在下方目录追加数据指纹及划分名，动作与目标图共用同一份 FP32 缓存。
+  cache_dir: ../datasets/simulation/sr_nomad_fisheye_v1/.nomad_cache
+
+# 前视鱼眼整幅等比缩到 96×72，上下各补 12 像素。
+image_preprocessing: fisheye_letterbox_v1
+image_size: [96, 96]
+# 此处记录预期采样方案。训练器实际读取正式 manifest.json 的同名字段。
+# 只平衡训练时的已知关系样本。验证、校准和测试保留完整候选组。
+relation_sampling: balanced_train_50_hard20_v1
+
+epochs: 100
+warmup_epochs: 4
+optimizer: adamw
+lr: 0.00005
+weight_decay: 0.01
+scheduler: linear_warmup_cosine
+max_norm: 1.0
+amp: true
+activation_checkpointing: false
+batch_size: 4
+relation_batch_size: 4
+eval_batch_size: 4
+gradient_accumulation_steps: 4
+print_log_freq: 50
+checkpoint_every: 10
+eval_sampling_batches: 1
+eval_action_samples: 4
+eval_fraction: 1.0
+eval_freq: 1
+
+model_type: nomad
+vision_encoder: nomad_vint
+obs_encoder: efficientnet-b0
+encoding_size: 256
+attn_unet: false
+cond_predict_scale: false
+mha_num_attention_heads: 4
+mha_num_attention_layers: 4
+mha_ff_dim_factor: 4
+down_dims: [64, 128, 256]
+num_diffusion_iters: 10
+goal_mask_prob: 0.5
+
+# 4 Hz，观测由历史三帧和当前帧组成，动作预测未来 2 秒。
+normalize: true
+context_type: temporal
+context_size: 3
+alpha: 0.0001
+distance: {min_dist_cat: 0, max_dist_cat: 20}
+action: {min_dist_cat: 3, max_dist_cat: 20}
+len_traj_pred: 8
+learn_angle: false
+
+spatial_bottleneck:
+  enabled: true
+  mode: bottleneck
+  representation: query_tokens
+  fusion: shared
+  num_sectors: 6
+  num_radial_bins: 4
+  token_dim: 64
+  num_attention_heads: 4
+  lambda_visitation: 0.1
+  stationary_epsilon_m: 0.0001
+  max_fit_points: 200000
+  fit_seed: 0
+  prior_smoothing_mass: 0.0001
+
+goal_relation:
+  enabled: true
+  hidden_dims: [128, 64]
+  lambda_reach: 1.0
+  lambda_distance: 1.0
+  lambda_start: 0.1
+  lambda_end: 1.0
+  warmup_steps: 500
+  distance_beta: 0.1
+  selector:
+    max_forward_skip: 2
+    use_distance: true
+    close_threshold: 3.0
+    radius: 4
+  runtime:
+    max_rejections: 3
+    rejection_timeout_s: 2.0
+    stale_timeout_s: 2.0

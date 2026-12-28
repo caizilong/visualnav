@@ -38,6 +38,13 @@ def resolve_spatial_bottleneck_config(config):
     if representation == "global_condition" and mode != "auxiliary":
         raise ValueError("The global-condition control is auxiliary-only")
     resolved["representation"] = representation
+    # Preserve the semantics of the auxiliary head in exported model configs
+    # and adaptation diagnostics, independently of the diffusion horizon.
+    if "visitation_horizon_steps" in config:
+        horizon = config["visitation_horizon_steps"]
+        if type(horizon) is not int or horizon < 1:
+            raise ValueError("spatial_bottleneck.visitation_horizon_steps must be a positive integer")
+        resolved["visitation_horizon_steps"] = horizon
     from vint_train.data.trajectory_regions import validate_definition
     resolved["discretization"] = validate_definition(config.get("discretization"))
     for key in ("num_sectors", "num_radial_bins"):
@@ -63,11 +70,6 @@ class SpatialBottleneck(nn.Module):
                  num_radial_bins=4, token_dim=64, num_attention_heads=4,
                  representation="query_tokens"):
         super().__init__()
-        for value in (feature_dim, condition_dim, num_sectors, num_radial_bins, token_dim, num_attention_heads):
-            if type(value) is not int or value < 1:
-                raise ValueError("Spatial bottleneck dimensions must be positive integers")
-        if token_dim % num_attention_heads:
-            raise ValueError("token_dim must be divisible by num_attention_heads")
         self.num_sectors = num_sectors
         self.num_radial_bins = num_radial_bins
         self.token_dim = token_dim

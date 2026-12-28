@@ -25,7 +25,10 @@ def window_denominators(action_batches, goal_masks, relation_batches, config=Non
             "temporal_count": temporal_count, "action_samples": b}
     if config is not None and config.get("spatial_bottleneck", {}).get("enabled", False):
         from .trajectory_visitation import visitation_targets
-        result["visitation"] = sum(int(visitation_targets(batch, config)[1].sum()) for batch in action_batches)
+        if len(action_batches) != len(goal_masks):
+            raise ValueError("Expected one goal mask for every action batch")
+        result["visitation"] = sum(int(visitation_targets(batch, config, goal_mask=mask)[1].sum())
+                                   for batch, mask in zip(action_batches, goal_masks))
     return result
 
 
@@ -42,7 +45,7 @@ def model_call(model, name, activation_checkpointing=False, **inputs):
 
 def action_loss_sums(model, batch, goal_mask, scheduler, config, device, activation_checkpointing=False,
                      visitation_metrics=None, diffusion_streams=None):
-    obs, goal, actions, distance, _, _, action_mask = batch
+    obs, goal, actions, distance, _, _, action_mask = batch[:7]
     mask = goal_mask.to(device)
     spatial_bottleneck = config.get("spatial_bottleneck", {})
     predict_visitation = spatial_bottleneck.get("enabled", False) and spatial_bottleneck.get("visitation_head_trained", True)
@@ -73,7 +76,7 @@ def action_loss_sums(model, batch, goal_mask, scheduler, config, device, activat
     sums = {"action": action, "temporal": temporal}
     if spatial_bottleneck.get("enabled", False):
         from .trajectory_visitation import visitation_targets, visitation_loss_sum
-        target, valid, counts = visitation_targets(batch, config, device)
+        target, valid, counts = visitation_targets(batch, config, device, goal_mask=goal_mask)
         logits = encoded["visitation_logits"] if predict_visitation else None
         sums["visitation"] = visitation_loss_sum(logits, target, valid) if predict_visitation else zero
         if visitation_metrics is not None:
@@ -96,7 +99,7 @@ def relation_loss_sums(model, batch, config, device, activation_checkpointing=Fa
     if valid_r.any():
         reach = F.binary_cross_entropy_with_logits(output["reachability_logit"][valid_r],
                                                    batch["reachable"].to(device)[valid_r], reduction="sum")
-    if valid_d.any():
+    if config["goal_relation"].get("lambda_distance", 1.) > 0 and valid_d.any():
         bound = config["goal_relation"]["label_definition"]["max_path_length_m"]
         distance = F.smooth_l1_loss(output["distance_m"][valid_d] / bound,
                                    batch["distance_m"].to(device)[valid_d] / bound,
@@ -110,10 +113,32 @@ def weighted_loss(sums, denominators, weights):
     return sum(terms) if terms else None
 
 
-def optimizer_update(model, optimizer, scaler, max_grad_norm):
+def gradient_norms(model, optimizer):
+    """L2 norms by optimizer group and by task head, before global clipping."""
+    groups = {g["name"]: g["params"] for g in optimizer.param_groups}
+    if hasattr(model.vision_encoder, "spatial_bottleneck"):
+        spatial = model.vision_encoder.spatial_bottleneck
+        groups["visitation"] = spatial.visitation_head.parameters()
+        if hasattr(spatial, "readout_attention"):
+            groups["readout"] = spatial.readout_attention.parameters()
+            groups["residual"] = spatial.residual_projection.parameters()
+    if hasattr(model, "goal_relation_head"):
+        groups["reach"] = model.goal_relation_head.reachability.parameters()
+        groups["distance"] = model.goal_relation_head.distance.parameters()
+    norms = {}
+    for name, params in groups.items():
+        values = [p.grad.norm() for p in params if p.grad is not None]
+        if values:
+            norms[name] = torch.stack(values).norm()
+    return dict(zip(norms, torch.stack(list(norms.values())).tolist()))
+
+
+def optimizer_update(model, optimizer, scaler, max_grad_norm, *, grad_log=None):
     """Return did_update and pre-clip norm; never inspect optimizer.step's return."""
     old_scale = scaler.get_scale()
     scaler.unscale_(optimizer)
+    if grad_log is not None:
+        grad_log.update(gradient_norms(model, optimizer))
     norm = torch.nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm)
     if not scaler.is_enabled() and not torch.isfinite(norm):
         raise FloatingPointError("Non-finite full-precision gradient")

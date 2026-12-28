@@ -1,6 +1,6 @@
 # ROS 2 deployment
 
-The deployment nodes use **ROS 2 Humble, rclpy and Python 3.10**. For CARLA, run the simulator client in its own [Conda environment](../README.md#local-carla-environment).
+The deployment nodes use **ROS 2 Humble, rclpy and Python 3.10**. For NoMaD, clone the external Diffusion Policy dependency as described in the [installation guide](../README.md#安装).
 
 ## Environment
 
@@ -10,13 +10,14 @@ From the repository root, in bash:
 conda env create -f deployment/deployment_environment.yaml
 conda activate visualnav_ros2
 source /opt/ros/humble/setup.bash
-python -m pip install -e train/ -e diffusion_policy/ --no-deps
+python -m pip install --no-deps -e train/
+export PYTHONPATH="$PWD/diffusion_policy${PYTHONPATH:+:$PYTHONPATH}"
 python -c 'import rclpy, torch, diffusers, efficientnet_pytorch, vint_train; from diffusion_policy.model.diffusion.conditional_unet1d import ConditionalUnet1D'
 ```
 
 Use `setup.zsh` when running zsh. ROS packages come from the installed Humble distribution, not from pip. The deployment environment pins the model dependencies to versions already used by this repository; GPU wheel selection may be adjusted for the target machine. No training logger packages are required by the deployment entry points.
 
-A compatible existing Python 3.10 training environment can also run these nodes after sourcing Humble and installing the two local packages. `nomad_train` was used for local verification, with the repository roots on `PYTHONPATH`. Installing editable packages makes imports independent of the current directory.
+In each new terminal, activate the environment, source Humble and export the dependency path from the repository root.
 
 ## Start the policy and controller
 
@@ -75,10 +76,6 @@ bash deployment/src/record_bag.sh demo
 bash deployment/src/create_topomap.sh topomap deployment/topomaps/bags/demo
 ```
 
-All optional driver nodes default to disabled. Configure camera parameters and joystick button/axis mappings under `deployment/config/`. The ROS 2 mux outputs `/cmd_vel` by default; set `cmd_vel_topic` to your base driver's input. `create_topomap.py` refuses to replace a nonempty map unless `--overwrite` is explicitly supplied. Its output is a consecutive RGB image sequence starting at `0.png`. The legacy training rosbag-processing scripts are separate from this ROS 2 deployment path.
+All optional driver nodes default to disabled. Configure camera parameters and joystick button/axis mappings under `deployment/config/`. The ROS 2 mux outputs `/cmd_vel` by default; set `cmd_vel_topic` to your base driver's input. `create_topomap.py` refuses to replace a nonempty map unless `--overwrite` is explicitly supplied. Its output is a consecutive RGB image sequence starting at `0.png`.
 
 Closed-loop simulation requires an external adapter to publish stamped RGB and translate velocity commands into simulator controls.
-
-## Verification
-
-Local verification on 2026-11-08: **21 GOAL_RELATION training tests and 10 ROS 2 deployment tests passed** using `nomad_train` (Python 3.10) and the installed Humble runtime. The deployment tests include actual small-model checkpoint loading and inference for exploration/navigation with synthetic RGB over DDS, plus image-timeout stopping. Launch argument loading, CLI help and shell syntax also passed. Real camera/base drivers and closed-loop navigation remain target-platform acceptance work.

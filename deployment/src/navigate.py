@@ -39,7 +39,8 @@ def main(args):
 @torch.no_grad()
 def run_legacy(args, model, config, ros):
     directory = Path(TOPOMAP_IMAGES_DIR) / args.dir
-    paths = sorted((p for p in directory.iterdir() if p.suffix.lower() in (".jpg", ".jpeg", ".png")),
+    paths = sorted((p for p in directory.iterdir() if p.suffix.lower() in (".jpg", ".jpeg", ".png")
+                    and p.name != "valid_mask.png"),
                    key=lambda p: int(p.stem))
     if not paths or [int(p.stem) for p in paths] != list(range(len(paths))):
         raise ValueError("Topomap images must have contiguous indices starting at zero")
@@ -67,8 +68,11 @@ def run_legacy(args, model, config, ros):
             start = max(closest_node - args.radius, 0)
             end = min(closest_node + args.radius + 1, goal_node)
             nomad = config["model_type"] == "nomad"
-            obs = transform_images(frames, config["image_size"], center_crop=nomad).to(device)
-            goals = torch.cat([transform_images(image, config["image_size"], center_crop=nomad)
+            preprocessing = model._model_config.get("image_preprocessing")
+            obs = transform_images(frames, config["image_size"], center_crop=nomad,
+                                   image_preprocessing=preprocessing).to(device)
+            goals = torch.cat([transform_images(image, config["image_size"], center_crop=nomad,
+                                                image_preprocessing=preprocessing)
                                for image in topomap[start:end + 1]]).to(device)
             if nomad:
                 condition = model("vision_encoder", obs_img=obs.repeat(len(goals), 1, 1, 1),

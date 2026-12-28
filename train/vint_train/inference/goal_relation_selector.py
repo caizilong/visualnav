@@ -97,8 +97,8 @@ def choose_subgoal(candidates, base_subgoal, completed_through, route_nodes,
         raise ValueError("Missing scores for legal base/forward candidates")
     for node in legal:
         r = rows[node]
-        if (not math.isfinite(r["probability"]) or not 0 <= r["probability"] <= 1
-                or not math.isfinite(r["distance_m"]) or r["distance_m"] < 0):
+        if (not 0 <= r["probability"] <= 1
+                or (use_distance and (not math.isfinite(r["distance_m"]) or r["distance_m"] < 0))):
             return {"selected_subgoal": None, "reason": "invalid_prediction", "fallback": False,
                     "base_accepted": False, "distance_changed_selection": False}
     accepted = [n for n in legal if rows[n]["probability"] >= threshold]
@@ -188,7 +188,9 @@ class GoalRelationSelector:
         self.counts["fallback"] += int(result["fallback"])
         self.counts["distance_changed"] += int(result["distance_changed_selection"])
         self.counts["invalid_predictions"] += int(result["reason"] == "invalid_prediction")
-        self.counts["distance_above_H"] += sum(math.isfinite(r["distance_m"]) and r["distance_m"] > self.horizon for r in candidates)
+        if self.use_distance:
+            self.counts["distance_above_H"] += sum(
+                math.isfinite(r["distance_m"]) and r["distance_m"] > self.horizon for r in candidates)
         if result["selected_subgoal"] is None:
             self.consecutive_rejections += 1
             if self.first_rejection_time is None:

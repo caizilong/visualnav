@@ -1,35 +1,24 @@
 name: nomad_train
 channels:
-- defaults
-- pytorch
+  - conda-forge
 dependencies:
-- python=3.8.5
-- cudatoolkit=10.
-- numpy
-- matplotlib
-- ipykernel
-- pip
-- pip:
-  - torch
-  - torchvision
-  - tqdm==4.64.0
-  - git+https://github.com/ildoonet/pytorch-gradual-warmup-lr.git
-  - opencv-python==4.6.0.66
-  - h5py==3.6.0
-  - wandb==0.12.18
-  - --extra-index-url https://rospypi.github.io/simple/ 
-  - rosbag
-  - roslz4
-  - prettytable
-  - efficientnet-pytorch
-  - warmup-scheduler
-  - diffusers==0.11.1
-  - huggingface-hub==0.25.2
-  - lmdb 
-  - vit-pytorch
-  - positional-encodings
-
-
-
-  
-
+  - python=3.10
+  - pip
+  - pip:
+      - torch==2.5.1
+      - torchvision==0.20.1
+      - numpy<2
+      - pillow
+      - pyyaml
+      - lmdb
+      - opencv-python-headless==4.10.0.84
+      - matplotlib
+      - tqdm
+      - prettytable
+      - wandb
+      - warmup-scheduler==0.3
+      - efficientnet-pytorch==0.7.1
+      - einops==0.8.0
+      - vit-pytorch==1.7.12
+      - diffusers==0.11.1
+      - huggingface-hub==0.25.2

@@ -2,11 +2,13 @@ import numpy as np
 import os
 import pickle
 import yaml
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 import tqdm
 import lmdb
 import hashlib
 import json
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 
 import torch
 from torch.utils.data import Dataset
@@ -19,12 +21,27 @@ from vint_train.data.data_utils import (
     to_local_coords,
     IMAGE_ASPECT_RATIO,
 )
+from vint_train.data.image_preprocessing import validate_image_preprocessing
+from vint_train.data.trajectory_regions import local_visit_positions
 
 
 # Increment when the cached image preprocessing changes.
 IMAGE_CACHE_VERSION = 1
 IMAGE_CACHE_BATCH_SIZE = 256
 IMAGE_CACHE_METADATA_KEY = b"__fp32_image_cache_metadata__"
+
+
+class VisitationSample(NamedTuple):
+    """Opt-in spatial labels. The seven original action fields keep their indices."""
+    obs_image: torch.Tensor
+    goal_image: torch.Tensor
+    actions: torch.Tensor
+    distance: torch.Tensor
+    goal_position: torch.Tensor
+    dataset_index: torch.Tensor
+    action_mask: torch.Tensor
+    visit_xy_m: torch.Tensor
+    visit_complete: torch.Tensor
 
 
 class ViNT_Dataset(Dataset):
@@ -51,6 +68,8 @@ class ViNT_Dataset(Dataset):
         goal_type: str = "image",
         dataset_config: Optional[Dict] = None,
         dataset_index: Optional[int] = None,
+        image_preprocessing: Optional[str] = None,
+        visitation_horizon_steps: Optional[int] = None,
     ):
         """
         Main ViNT dataset class
@@ -64,6 +83,7 @@ class ViNT_Dataset(Dataset):
             max_dist_cat (int): Maximum distance category to use
             negative_mining (bool): Whether to use negative mining from the ViNG paper (Shah et al.) (https://arxiv.org/abs/2012.09812)
             len_traj_pred (int): Length of trajectory of waypoints to predict if this is an action dataset
+            visitation_horizon_steps (int): Optional separate label length, in waypoints. Does not change the action index.
             learn_angle (bool): Whether to learn the yaw of the robot at each predicted waypoint if this is an action dataset
             context_size (int): Number of previous observations to use as context
             context_type (str): Whether to use temporal, randomized, or randomized temporal context
@@ -84,6 +104,7 @@ class ViNT_Dataset(Dataset):
             self.traj_names.remove("")
 
         self.image_size = image_size
+        self.image_preprocessing = validate_image_preprocessing(image_preprocessing)
         if not isinstance(waypoint_spacing, int) or waypoint_spacing < 1:
             raise ValueError("waypoint_spacing must be a positive integer")
         if not isinstance(goals_per_obs, int) or goals_per_obs < 1:
@@ -97,6 +118,10 @@ class ViNT_Dataset(Dataset):
         if self.negative_mining:
             self.distance_categories.append(-1)
         self.len_traj_pred = len_traj_pred
+        if visitation_horizon_steps is not None and (
+                type(visitation_horizon_steps) is not int or visitation_horizon_steps < 1):
+            raise ValueError("visitation_horizon_steps must be a positive integer")
+        self.visitation_horizon_steps = visitation_horizon_steps
         self.learn_angle = learn_angle
 
         self.min_action_distance = min_action_distance
@@ -129,6 +154,8 @@ class ViNT_Dataset(Dataset):
         self.data_config = all_data_config[self.dataset_name] if dataset_config is None else dict(dataset_config)
         self.trajectory_cache = {}
         cache_identity = os.path.abspath(data_folder) + "\n" + "\n".join(self.traj_names)
+        if self.image_preprocessing is not None:
+            cache_identity += "\nimage_preprocessing=" + self.image_preprocessing
         self._cache_id = hashlib.sha256(cache_identity.encode()).hexdigest()[:12]
         self._load_index()
         self._build_caches()
@@ -150,9 +177,12 @@ class ViNT_Dataset(Dataset):
     def _build_caches(self, use_tqdm: bool = True):
         """Cache cropped/resized CHW FP32 pixels, before ImageNet normalization."""
         width, height = self.image_size
+        # Memory and action training can reuse one fisheye cache when they
+        # select the same split directory, RGB root, ordered routes and size.
+        namespace = self.image_preprocessing or self.dataset_name
         cache_filename = os.path.join(
             self.data_split_folder,
-            f"dataset_{self.dataset_name}_{self._cache_id}"
+            f"dataset_{namespace}_{self._cache_id}"
             f"_fp32_v{IMAGE_CACHE_VERSION}_{width}x{height}.lmdb",
         )
         self._image_cache_path = cache_filename
@@ -165,6 +195,8 @@ class ViNT_Dataset(Dataset):
             "scale": "0_to_1",
             "num_images": len(self.goals_index),
         }
+        if self.image_preprocessing is not None:
+            metadata["image_preprocessing"] = self.image_preprocessing
 
         # Load all the trajectories into memory. These should already be loaded, but just in case.
         for traj_name in self.traj_names:
@@ -188,7 +220,17 @@ class ViNT_Dataset(Dataset):
                   f"({len(self.goals_index)} images, {total_bytes / 2**30:.2f} GiB pixels)")
             # Bounded transactions avoid retaining an entire dataset's FP32
             # pixels in one transaction. Interrupted builds resume committed chunks.
-            with lmdb.open(cache_filename, map_size=2**40) as image_cache:
+            # Only parallelize image decoding. All LMDB access remains on the
+            # calling thread, with the original key order and bounded batches.
+            def decode(path):
+                image = img_path_to_data(path, self.image_size, image_preprocessing=self.image_preprocessing)
+                if tuple(image.shape) != tuple(metadata["shape"]):
+                    raise ValueError(f"Expected RGB image {metadata['shape']}, got {tuple(image.shape)}: {path}")
+                return np.asarray(image.numpy(), dtype="<f4", order="C").tobytes()
+
+            threads = int(os.environ.get("NOMAD_CACHE_THREADS", "1"))
+            pool = ThreadPoolExecutor(threads) if threads > 1 else nullcontext()
+            with pool as executor, lmdb.open(cache_filename, map_size=2**40) as image_cache:
                 starts = range(0, len(self.goals_index), IMAGE_CACHE_BATCH_SIZE)
                 for start in tqdm.tqdm(
                     starts, disable=not use_tqdm, dynamic_ncols=True,
@@ -196,17 +238,11 @@ class ViNT_Dataset(Dataset):
                 ):
                     batch = self.goals_index[start:start + IMAGE_CACHE_BATCH_SIZE]
                     with image_cache.begin(write=True) as txn:
-                        for traj_name, time in batch:
-                            image_path = get_data_path(self.data_folder, traj_name, time)
-                            key = image_path.encode()
-                            if txn.get(key) is not None:
-                                continue
-                            image = img_path_to_data(image_path, self.image_size)
-                            if tuple(image.shape) != tuple(metadata["shape"]):
-                                raise ValueError(f"Expected RGB image {metadata['shape']}, "
-                                                 f"got {tuple(image.shape)}: {image_path}")
-                            pixels = np.asarray(image.numpy(), dtype="<f4", order="C")
-                            txn.put(key, pixels.tobytes())
+                        paths = [get_data_path(self.data_folder, name, t) for name, t in batch]
+                        missing = [p for p in paths if txn.get(p.encode()) is None]
+                        pixels = (executor.map if executor else map)(decode, missing)
+                        for path, buf in zip(missing, pixels):
+                            txn.put(path.encode(), buf)
                 with image_cache.begin(write=True) as txn:
                     if txn.stat()["entries"] != metadata["num_images"]:
                         raise RuntimeError(f"FP32 image cache image count mismatch: {cache_filename}")
@@ -283,8 +319,12 @@ class ViNT_Dataset(Dataset):
 
     def _load_image(self, trajectory_name, time):
         image_path = get_data_path(self.data_folder, trajectory_name, time)
+        return self.cached_image(image_path)
+
+    def cached_image(self, image_path):
+        """Share pre-normalization pixels with relation samples in the same split."""
         with self._image_cache.begin() as txn:
-            image_buffer = txn.get(image_path.encode())
+            image_buffer = txn.get(os.fspath(image_path).encode())
         if image_buffer is None:
             raise FileNotFoundError(f"Image missing from FP32 cache: {image_path}")
         width, height = self.image_size
@@ -298,49 +338,44 @@ class ViNT_Dataset(Dataset):
         return torch.from_numpy(pixels)
 
     def _compute_actions(self, traj_data, curr_time, goal_time):
-        start_index = curr_time
-        end_index = curr_time + self.len_traj_pred * self.waypoint_spacing + 1
-        yaw = np.stack(
-            traj_data["yaw"][start_index:end_index:self.waypoint_spacing]
-        ).astype(np.float64, copy=False)
-        positions = np.asarray(
-            traj_data["position"][start_index:end_index:self.waypoint_spacing],
-            dtype=np.float64,
-        )
-        goal_pos = np.asarray(
-            traj_data["position"][min(goal_time, len(traj_data["position"]) - 1)],
-            dtype=np.float64,
-        )
+        end = curr_time + self.len_traj_pred * self.waypoint_spacing + 1
+        window = slice(curr_time, end, self.waypoint_spacing)
+        yaw = np.stack(traj_data["yaw"][window]).astype(np.float64, copy=False).reshape(-1)
+        positions = np.asarray(traj_data["position"][window], dtype=np.float64)
+        if positions.shape != (self.len_traj_pred + 1, 2) or len(yaw) != len(positions):
+            raise ValueError(f"Incomplete action window at frame {curr_time}")
 
-        if len(yaw.shape) == 2:
-            yaw = yaw.squeeze(1)
-
-        if yaw.shape != (self.len_traj_pred + 1,):
-            const_len = self.len_traj_pred + 1 - yaw.shape[0]
-            yaw = np.concatenate([yaw, np.repeat(yaw[-1], const_len)])
-            positions = np.concatenate([positions, np.repeat(positions[-1][None], const_len, axis=0)], axis=0)
-
-        assert yaw.shape == (self.len_traj_pred + 1,), f"{yaw.shape} and {(self.len_traj_pred + 1,)} should be equal"
-        assert positions.shape == (self.len_traj_pred + 1, 2), f"{positions.shape} and {(self.len_traj_pred + 1, 2)} should be equal"
-
-        waypoints = to_local_coords(positions, positions[0], yaw[0])
-        goal_pos = to_local_coords(goal_pos, positions[0], yaw[0])
-
-        assert waypoints.shape == (self.len_traj_pred + 1, 2), f"{waypoints.shape} and {(self.len_traj_pred + 1, 2)} should be equal"
+        actions = to_local_coords(positions[1:], positions[0], yaw[0])
+        # A mined negative has no goal position in this trajectory's frame.
+        if goal_time is None:
+            goal_pos = np.zeros(2)
+        else:
+            goal = np.asarray(traj_data["position"][goal_time], dtype=np.float64)
+            goal_pos = to_local_coords(goal, positions[0], yaw[0])
 
         if self.learn_angle:
             yaw = yaw[1:] - yaw[0]
-            actions = np.concatenate([waypoints[1:], yaw[:, None]], axis=-1)
-        else:
-            actions = waypoints[1:]
-        
-        if self.normalize:
-            actions[:, :2] /= self.data_config["metric_waypoint_spacing"] * self.waypoint_spacing
-            goal_pos /= self.data_config["metric_waypoint_spacing"] * self.waypoint_spacing
+            actions = np.concatenate([actions, yaw[:, None]], axis=-1)
 
-        assert actions.shape == (self.len_traj_pred, self.num_action_params), f"{actions.shape} and {(self.len_traj_pred, self.num_action_params)} should be equal"
+        if self.normalize:
+            scale = self.data_config["metric_waypoint_spacing"] * self.waypoint_spacing
+            actions[:, :2] /= scale
+            goal_pos /= scale
 
         return actions, goal_pos
+
+    def _visit_window(self, trajectory, time):
+        """Read only this segment's positions and the anchor yaw, never future RGB."""
+        steps = self.visitation_horizon_steps
+        end = time + steps * self.waypoint_spacing
+        positions = trajectory["position"]
+        if end >= len(positions) - self.end_slack:
+            # Preserve the shorter action window, but mask all spatial targets.
+            return torch.zeros((steps, 2), dtype=torch.float64), torch.tensor(False)
+        xy = np.asarray(positions[time:end + 1:self.waypoint_spacing], dtype=np.float64)
+        yaw = np.asarray(trajectory["yaw"][time], dtype=np.float64).item()
+        local = local_visit_positions(xy[1:] - xy[0], yaw)
+        return torch.from_numpy(local), torch.tensor(True)
     
     def _get_trajectory(self, trajectory_name):
         if trajectory_name in self.trajectory_cache:
@@ -354,17 +389,12 @@ class ViNT_Dataset(Dataset):
     def __len__(self) -> int:
         return len(self.index_to_data) * self.goals_per_obs
 
-    def __getitem__(self, i: int) -> Tuple[torch.Tensor]:
-        """
-        Args:
-            i (int): index to ith datapoint
-        Returns:
-            Tuple of tensors containing the context, observation, goal, transformed context, transformed observation, transformed goal, distance label, and action label
-                obs_image (torch.Tensor): tensor of shape [3, H, W] containing the image of the robot's observation
-                goal_image (torch.Tensor): tensor of shape [3, H, W] containing the subgoal image 
-                dist_label (torch.Tensor): tensor of shape (1,) containing the distance labels from the observation to the goal
-                action_label (torch.Tensor): tensor of shape (5, 2) or (5, 4) (if training with angle) containing the action labels from the observation to the goal
-                which_dataset (torch.Tensor): index of the datapoint in the dataset [for identifying the dataset for visualization when using multiple datasets]
+    def __getitem__(self, i: int) -> Tuple[torch.Tensor, ...]:
+        """Return the seven ordinary ViNT tensors or an opt-in VisitationSample.
+
+        Only the sampled goal and the context ending at curr_time are decoded.
+        Auxiliary future positions are labels in meters, separate from the
+        normalized len_traj_pred action positions.
         """
         # Repeated observations independently sample a new goal on each access.
         f_curr, curr_time, max_goal_dist = self.index_to_data[i // self.goals_per_obs]
@@ -392,36 +422,20 @@ class ViNT_Dataset(Dataset):
         # Load goal image
         goal_image = self._load_image(f_goal, goal_time)
 
-        # Load other trajectory data
-        curr_traj_data = self._get_trajectory(f_curr)
-        curr_traj_len = len(curr_traj_data["position"])
-        assert curr_time < curr_traj_len, f"{curr_time} and {curr_traj_len}"
-
-        goal_traj_data = self._get_trajectory(f_goal)
-        goal_traj_len = len(goal_traj_data["position"])
-        assert goal_time < goal_traj_len, f"{goal_time} an {goal_traj_len}"
-
-        # Compute actions
-        actions, goal_pos = self._compute_actions(curr_traj_data, curr_time, goal_time)
-        
-        # Compute distances
+        trajectory = self._get_trajectory(f_curr)
+        actions, goal_pos = self._compute_actions(trajectory, curr_time, None if goal_is_negative else goal_time)
         if goal_is_negative:
             distance = self.max_dist_cat
         else:
             distance = (goal_time - curr_time) // self.waypoint_spacing
-            assert (goal_time - curr_time) % self.waypoint_spacing == 0, f"{goal_time} and {curr_time} should be separated by an integer multiple of {self.waypoint_spacing}"
         
         actions_torch = torch.as_tensor(actions, dtype=torch.float32)
         if self.learn_angle:
             actions_torch = calculate_sin_cos(actions_torch)
         
-        action_mask = (
-            (distance < self.max_action_distance) and
-            (distance > self.min_action_distance) and
-            (not goal_is_negative)
-        )
+        action_mask = not goal_is_negative and self.min_action_distance < distance < self.max_action_distance
 
-        return (
+        sample = (
             torch.as_tensor(obs_image, dtype=torch.float32),
             torch.as_tensor(goal_image, dtype=torch.float32),
             actions_torch,
@@ -430,3 +444,6 @@ class ViNT_Dataset(Dataset):
             torch.as_tensor(self.dataset_index, dtype=torch.int64),
             torch.as_tensor(action_mask, dtype=torch.float32),
         )
+        if self.visitation_horizon_steps is None:
+            return sample
+        return VisitationSample(*sample, *self._visit_window(trajectory, curr_time))
