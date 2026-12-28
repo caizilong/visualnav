@@ -123,6 +123,22 @@ eval_fraction: 0.25
 wandb_log_freq: 10 # in iterations
 eval_freq: 1 # in epochs
 
+spatial_bottleneck: &spatial_bottleneck
+  enabled: false
+  mode: bottleneck  # auxiliary removes feedback, but keeps the same auxiliary task.
+  representation: query_tokens  # CLI also provides global_condition / pooled_spatial controls.
+  fusion: shared
+  num_sectors: 6
+  num_radial_bins: 4
+  token_dim: 64
+  num_attention_heads: 4
+  lambda_visitation: 0.1  # Initial weight; tune only using train/validation data.
+  stationary_epsilon_m: 0.0001  # Numerical dead zone for undefined bearings.
+  max_fit_points: 200000
+  fit_seed: 0  # Shared across training seeds, so spatial bins remain identical.
+  prior_smoothing_mass: 0.0001  # Fixed before validation; prevents log(0) for unseen bins.
+  # Spatial bins are fitted on the selected ViNT train split or loaded from simulation statistics.
+
 # With both modules disabled, use the datasets and training settings above.
 # Set training_profile: simulation_scratch for a baseline on exported trajectories.
 # Without --dataset, enabling an extension or passing an ablation flag selects this profile.
@@ -146,28 +162,21 @@ simulation_training:
   eval_sampling_batches: 1
   eval_action_samples: 4
   eval_fraction: 1.0
+  # Use 4 seconds for spatial supervision only on the 4 Hz simulation data.
+  spatial_bottleneck:
+    <<: *spatial_bottleneck
+    visitation_horizon_steps: 16
+  training_turn_sampling:
+    enabled: true
+    max_fraction_per_side: 0.15
+    per_origin: 3
+    per_family_site: 24
+    per_site: 100
 
 simulation:
-  # Set these paths to the existing export and statistics before scratch training.
-  manifest: ../datasets/simulation/manifest.json
-  action_statistics: ../datasets/simulation/action_stats.json
-  trajectory_region_statistics: ../datasets/simulation/trajectory_region_statistics.json
-
-spatial_bottleneck:
-  enabled: false
-  mode: bottleneck  # auxiliary removes feedback, but keeps the same auxiliary task.
-  representation: query_tokens  # CLI also provides global_condition / pooled_spatial controls.
-  fusion: shared
-  num_sectors: 6
-  num_radial_bins: 4
-  token_dim: 64
-  num_attention_heads: 4
-  lambda_visitation: 0.1  # Initial weight; tune only using train/validation data.
-  stationary_epsilon_m: 0.0001  # Numerical dead zone for undefined bearings.
-  max_fit_points: 200000
-  fit_seed: 0  # Shared across training seeds, so spatial bins remain identical.
-  prior_smoothing_mass: 0.0001  # Fixed before validation; prevents log(0) for unseen bins.
-  # Spatial bins are fitted on the selected ViNT train split or loaded from simulation statistics.
+  manifest: ../datasets/simulation/sr_nomad_fisheye_v2/manifest.json
+  action_statistics: ../datasets/simulation/sr_nomad_fisheye_v2/action_stats.json
+  trajectory_region_statistics: ../datasets/simulation/sr_nomad_fisheye_v2/trajectory_region_statistics.json
 
 goal_relation:
   enabled: false

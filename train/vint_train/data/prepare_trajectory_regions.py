@@ -19,6 +19,8 @@ def main():
     defaults = Path(__file__).resolve().parents[2] / "config/defaults.yaml"
     config = yaml.safe_load(defaults.read_text())
     config.update(yaml.safe_load(Path(args.config).read_text()))
+    # Match train.py when a YAML file defines separate native and simulation horizons.
+    config.update(config.pop("simulation_training", None) or {})
     simulation = config.get("simulation", {})
     manifest = args.manifest or simulation.get("manifest")
     if not manifest:

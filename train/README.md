@@ -19,7 +19,9 @@ python train.py -c config/nomad.yaml --dataset go_stanford --spatial-bottleneck-
 
 ## 用导出的仿真轨迹训练
 
-根据已有的轨迹清单选择[鱼眼 v1](config/sr_nomad_fisheye_v1.yaml) 或[鱼眼 v2](config/sr_nomad_fisheye_v2.yaml)。核对 `simulation` 中的清单、动作统计和空间统计路径。v2 默认开启转向采样，需要清单目录下与训练关系数据匹配的 `relations/train_turns.npz`。没有该索引时可将 `training_turn_sampling.enabled` 设为 `false`，沿用原有的正负样本分层采样。
+使用[鱼眼 v2 配置](config/sr_nomad_fisheye_v2.yaml)训练 SR-NoMaD。数据集需单独准备，默认位置为 `../datasets/simulation/sr_nomad_fisheye_v2/`。每条原始轨迹在 `trajectories/` 下，包含逐帧 JPG、`traj_data.pkl` 和 `metadata.json`。训练使用 `manifest.json` 中的连续段和数据划分，动作和空间统计分别读取 `action_stats.json` 与 `trajectory_region_statistics.json`。
+
+如果数据放在其他位置，请同步修改配置中 `simulation` 下的路径。v2 默认开启转向采样，需要清单目录下与训练关系数据匹配的 `relations/train_turns.npz`。没有该索引时可将 `training_turn_sampling.enabled` 设为 `false`，沿用正负样本分层采样。
 
 ```bash
 python train.py -c config/sr_nomad_fisheye_v2.yaml
@@ -48,7 +50,7 @@ goal_relation:
   enabled: false
 ```
 
-默认两个模块都关闭，使用原 NoMaD 训练数据和参数。未指定 `--dataset` 时，打开任一模块或传入消融选项会应用 `simulation_training` 参数，从 `simulation.manifest` 读取已导出的轨迹。请先把 `simulation` 中的路径改为实际数据和统计文件的位置。两个模块都关闭时，可在 YAML 顶层设置 `training_profile: simulation_scratch`，或传入 `--ablation baseline`，用同一份轨迹训练 NoMaD 对照组。
+默认两个模块都关闭，使用原 NoMaD 训练数据和参数。未指定 `--dataset` 时，打开任一模块或传入消融选项会应用 `simulation_training` 参数，读取同一份鱼眼 v2 清单。16 步空间监督和转向采样配置只对仿真训练生效。传入 `--ablation baseline --spatial-bottleneck-mode off` 可用同一份轨迹训练 NoMaD 对照组。
 
 `--spatial-bottleneck-mode` 和 `--ablation` 分别覆盖对应模块的 YAML 选择。可用 `python train.py --help` 查看消融选项。数据准备和校准命令的参数可在 `train/` 下查看。
 
@@ -63,6 +65,8 @@ python -m vint_train.training.calibrate_goal_relation --help
 ## 动作适配、联合微调与记忆训练
 
 [动作适配](vint_train/training/adapt_actions.py)使用新轨迹更新扩散 U-Net。[联合微调](vint_train/training/finetune_joint.py)从适配后的权重继续训练，并复用原始目标关系数据。[记忆训练](vint_train/training/memory_train.py)需要完整的 SR-NoMaD 权重，训练期间冻结基础模型。
+
+联合微调时用 `--base` 指定动作适配检查点，用 `--output` 指定新运行目录。动作轨迹默认从原联合训练清单的数据根目录读取，也可用 `--data-root` 指定。加载时会校验源数据指纹和训练划分，避免把其他数据集的标签用于当前实验。
 
 ```bash
 python -m vint_train.training.adapt_actions --help

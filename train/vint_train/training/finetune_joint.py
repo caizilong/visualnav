@@ -66,6 +66,8 @@ def inputs(args):
     bundle = load_manifest(cfg["simulation"]["manifest"], cfg["context_size"])
     if joint["data_fingerprint"] != bundle["fingerprint"]:
         raise ValueError("Relation data differs from the source joint run")
+    if args.data_root is None:
+        args.data_root = bundle["root"]
     splits = adapted["splits"]
     train_paths = {(args.data_root/n).resolve() for n in splits["train"]}
     replay_paths = {(bundle["root"]/r["name"]).resolve() for r in bundle["trajectories"]["train"]}
@@ -89,9 +91,9 @@ def inputs(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--base", type=Path, default=Path("logs/town01_action10/epoch_10.pth"))
-    parser.add_argument("--data-root", type=Path, default=Path("../datasets/simulation"))
-    parser.add_argument("--output", type=Path, default=Path("logs/town01_joint_ft10"))
+    parser.add_argument("--base", type=Path, required=True, help="Checkpoint produced by adapt_actions")
+    parser.add_argument("--data-root", type=Path, help="Action split root (defaults to the source manifest's data root)")
+    parser.add_argument("--output", type=Path, required=True, help="New directory for this run")
     parser.add_argument("--epochs", type=int, default=10)
     parser.add_argument("--device", default="cuda")
     parser.add_argument("--workers", type=int, default=2)
