@@ -1,16 +1,9 @@
+from typing import Optional
+
 import torch
 from torch import nn
-
 from einops import rearrange
 from einops.layers.torch import Rearrange
-
-
-import torch
-import torch.nn as nn
-import torch.nn.functional as F
-from typing import List, Dict, Optional, Tuple
-from vit_pytorch import SimpleViT
-import pdb
 
 
 class ViT(nn.Module):
@@ -39,15 +32,15 @@ class ViT(nn.Module):
             context_size=context_size,
             image_size=(self.image_height, self.image_width*(self.context_size + 2)),
             patch_size=self.patch_size,
-            dim=encoding_size,
+            dim=obs_encoding_size,
             depth = mha_num_attention_layers,
             heads = mha_num_attention_heads,
-            mlp_dim = encoding_size
+            mlp_dim=obs_encoding_size,
         )
 
     def forward(
-        self, obs_img: torch.tensor, goal_img: torch.tensor, input_goal_mask: torch.tensor
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        self, obs_img: torch.Tensor, goal_img: torch.Tensor, input_goal_mask: torch.Tensor
+    ) -> torch.Tensor:
 
         obs_img_list = list(torch.split(obs_img, 3, dim=1))
         obsgoal_img_list = obs_img_list + [goal_img]
@@ -56,10 +49,7 @@ class ViT(nn.Module):
         assert x.shape[1] == 3, "input image channel is not 3"
         assert x.shape[2] == self.image_height, f"input image height is not {self.image_height}"
         assert x.shape[3] == self.image_width*(self.context_size + 2), f"input image width is not {self.image_width}*(context_size + 2)"
-       
-        final_repr = self.ViT(x)
-        
-        return final_repr
+        return self.ViT(x, input_goal_mask=input_goal_mask)
 
 # Helper Functions for ViT
 

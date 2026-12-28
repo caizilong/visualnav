@@ -19,6 +19,5 @@ dependencies:
       - warmup-scheduler==0.3
       - efficientnet-pytorch==0.7.1
       - einops==0.8.0
-      - vit-pytorch==1.7.12
       - diffusers==0.11.1
       - huggingface-hub==0.25.2
