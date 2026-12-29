@@ -240,6 +240,58 @@ class SimulationResumeTests(unittest.TestCase):
     def test_epoch_boundary_still_starts_next_epoch(self):
         self.check_interruption(interval=0)
 
+    def test_validation_can_resume_before_training_or_at_the_stop_boundary(self):
+        full = self.root / "continuous"
+        self.run_training(full)
+        for completed in (1, 2):
+            with self.subTest(completed=completed):
+                before = self.root / f"before_{completed}"
+                after = self.root / f"after_{completed}"
+                # The epoch file is durable, but its validation has not committed.
+                def validate(*args):
+                    random.random(), np.random.rand(), torch.rand(1)
+                    if args[-1] + 1 == completed:
+                        raise InterruptedError
+                    return {}
+
+                with self.assertRaises(InterruptedError):
+                    train.run_simulation_scratch(dict(self.config, project_folder=str(before)),
+                                                 validation_fn=validate)
+                cfg = dict(self.config, project_folder=str(after),
+                           resume_from=str(before / "checkpoint_latest.pth"))
+                calls = []
+
+                def replay(*args):
+                    random.random(), np.random.rand(), torch.rand(1)
+                    calls.append(args[-1])
+                    return {}
+
+                train.run_simulation_scratch(cfg, stop_after_epoch=2, validation_fn=replay,
+                                             resume_pending_validation=True)
+                self.assertEqual(calls, list(range(completed-1, 2)))
+                rows = records(after, "metrics.jsonl")
+                expected = records(full, "metrics.jsonl")[completed-1:]
+                for row, ref in zip(rows, expected):
+                    for key in ("epoch", "successful_steps", "next_lr"):
+                        self.assertEqual(row[key], ref[key])
+                    self.assertEqual(row["train"]["windows"], ref["train"]["windows"])
+                if completed == 2:
+                    self.assertFalse((after / "steps.jsonl").exists())
+                    with self.assertRaisesRegex(ValueError, "stop boundary"):
+                        train.run_simulation_scratch(cfg, stop_after_epoch=2)
+                else:
+                    self.assert_same_result(full, after)
+
+    def test_missing_epoch_metrics_cannot_replay_validation(self):
+        self.run_training(self.root / "base")
+        saved = checkpoint(self.root / "base/checkpoint_latest.pth")
+        del saved["train_metrics"]
+        torch.save(saved, self.root / "legacy.pt")
+        cfg = dict(self.config, project_folder=str(self.root / "after"),
+                   resume_from=str(self.root / "legacy.pt"))
+        with self.assertRaisesRegex(ValueError, "training metrics"):
+            train.run_simulation_scratch(cfg, resume_pending_validation=True)
+
     def test_invalid_interval(self):
         for interval in (-1, True, 1.5):
             with self.subTest(interval=interval), self.assertRaisesRegex(ValueError, "recovery_every"):

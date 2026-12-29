@@ -54,6 +54,30 @@ python train.py -c config/sr_nomad_fisheye_v2.yaml --resume logs/RUN/checkpoint_
 
 快照包含模型、EMA、优化器、学习率调度、AMP、随机数状态和本轮累计指标。恢复时根据原始种子重建动作与 R/D 采样顺序，已保存的窗口不会再次反向传播。保持数据、模型、训练计划、批大小、累积步数、加载进程数、软硬件环境和 GPU 排列一致。保存间隔可调整。只加载可信来源的检查点。不同硬件或非确定性算子可能造成数值差异。
 
+### 第一阶段专用入口
+
+[第一阶段脚本](vint_train/training/v2_stage1.py)仅用于固定版本的鱼眼 v2 数据。A0、A4、B3 使用 10 轮的学习率计划，预热 1 轮，第 3 轮验证结束即停止。每轮验证 Town04 固定的 512 个动作窗口，B3 还验证 256 个完整决策组。第 3 轮增加全部 42,620 个动作窗口和 B3 的 134,856 对 R/D 候选。
+
+新环境需要将同版本数据放在默认目录，包含 `reports/export_audit.json`、两份训练统计和转向采样索引。以下命令只准备验证索引和图像缓存。已有匹配的本机缓存和索引时可跳过。
+
+```bash
+python -m vint_train.training.v2_prep validate
+python -m vint_train.training.v2_prep cache
+python -m vint_train.training.v2_fixed_eval
+```
+
+恢复时需要 CUDA 和 `nvidia-smi`。保留已中断运行的完整目录，包括 `steps.jsonl`、已完成轮次的编号检查点、指标和验证文件。一次只选一个模型，并将示例路径换成该模型最近的完整快照。轮内使用 `recovery_window.pt`，整轮使用 `checkpoint_latest.pth` 或同轮的编号文件。
+
+```bash
+python -m vint_train.training.v2_stage1 --models A4 --resume logs/RUN/A4/recovery_window.pt
+```
+
+每个窗口含一个批次，默认每 4,000 个窗口保存一次。可用 `--recovery-every` 改变间隔。恢复会把截至快照的日志和验证历史复制到新目录 `logs/v2_stage1/resumed/<时间戳>/A4/`，也可用 `--resume-root` 指定新的父目录。用 `python -m vint_train.training.v2_stage1_audit --root <恢复父目录> --models A4` 审计恢复结果。
+
+若新版整轮快照已保存但验证未完成，脚本先补验证。第 3 轮只补验证，已完成的第一阶段会拒绝重启。旧版快照缺少训练统计且验证中断时，需选择此前的轮内快照或已完成验证的整轮快照。
+
+在 `train/` 下可用 `CUDA_VISIBLE_DEVICES='' python -m unittest discover -s tests -p 'test_*resume.py'` 运行通用恢复测试，用 `CUDA_VISIBLE_DEVICES='' python -m unittest discover -s tests -p 'test_v2_stage1.py'` 运行第一阶段测试。两组测试均无需正式数据或权重。
+
 ## 训练选项与校准
 
 目标关系训练需要可达性标签，启用距离监督还需要经过验证的最短路径。原生 `go_stanford` 缺少这些信息。记忆分支依赖已经训练好的空间瓶颈和目标关系联合模型。

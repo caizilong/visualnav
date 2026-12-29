@@ -480,8 +480,13 @@ def evaluate(model, action_dataset, relation_dataset, config, device, epoch):
     return result
 
 
-def run_simulation_scratch(config, *, stop_after_epoch=None, validation_fn=None, recovery_every=None):
-    """An optional one-based stop boundary never shortens the LR schedule."""
+def run_simulation_scratch(config, *, stop_after_epoch=None, validation_fn=None,
+                           recovery_every=None, resume_pending_validation=False):
+    """An optional one-based stop boundary never shortens the LR schedule.
+
+    A caller that verifies the run history can request completion of an interrupted
+    validation. In that case the epoch checkpoint already includes the LR step.
+    """
     config = copy.deepcopy(config)
     if recovery_every is not None:
         config["recovery_every"] = recovery_every
@@ -658,6 +663,7 @@ def run_simulation_scratch(config, *, stop_after_epoch=None, validation_fn=None,
         spec["spatial_bottleneck"] = copy.deepcopy(config["spatial_bottleneck"])
         spec["normalization"] += "; visitation_valid_sample_count"
     progress = None
+    pending_train = None
     epoch_start = successful_steps = 0
     if config.get("resume_from"):
         saved = torch.load(config["resume_from"], map_location="cpu", weights_only=False)
@@ -667,7 +673,15 @@ def run_simulation_scratch(config, *, stop_after_epoch=None, validation_fn=None,
         if saved["checkpoint_boundary"] == "window":
             progress = {key: saved[key] for key in WINDOW_FIELDS}
             print(f"Resuming epoch {epoch_start} after {progress['totals']['windows']} complete windows")
+        elif resume_pending_validation:
+            pending_train = saved.get("train_metrics")
         del saved
+    if resume_pending_validation and pending_train is None:
+        raise ValueError("Pending validation requires an epoch checkpoint with training metrics")
+    end = config["epochs"] if stop_after_epoch is None else stop_after_epoch
+    if type(end) is not int or not 0 <= epoch_start <= end <= config["epochs"] or (
+            epoch_start == end and pending_train is None):
+        raise ValueError("Invalid stop boundary for this training schedule")
     (folder / "resolved_config.yaml").write_text(yaml.safe_dump(config, sort_keys=False))
     (folder / "dataset_manifest.json").write_text(json.dumps({"manifest": bundle["manifest"],
                                                             "files": bundle["file_hashes"]}, indent=2, allow_nan=False))
@@ -694,9 +708,21 @@ def run_simulation_scratch(config, *, stop_after_epoch=None, validation_fn=None,
             "excluding_known_unused": sum(p.numel() for n, p in model.named_parameters()
                                             if n not in set(compatibility_only + inactive_spatial_bottleneck))},
         "resume_from": config.get("resume_from"), "torch_version": torch.__version__}, indent=2))
-    end = config["epochs"] if stop_after_epoch is None else stop_after_epoch
-    if type(end) is not int or not epoch_start < end <= config["epochs"]:
-        raise ValueError("Invalid stop boundary for this training schedule")
+
+    def finish_epoch(epoch, train_metrics, started):
+        if validation_fn is None:
+            validation = evaluate(ema.averaged_model, action_val, relation_val, config, device, epoch)
+        else:
+            with isolated_evaluation_rng(list(range(torch.cuda.device_count()))):
+                validation = validation_fn(ema.averaged_model, action_val, relation_val, config, device, epoch)
+        metrics = {"epoch": epoch, "successful_steps": successful_steps, "train": train_metrics,
+                   "validation": validation, "next_lr": optimizer.param_groups[0]["lr"],
+                   "epoch_wall_time_s": time.monotonic() - started}
+        append_json(folder / "metrics.jsonl", metrics)
+        print(f"Epoch {epoch} metrics: {finite_json(metrics)}")
+
+    if pending_train is not None:
+        finish_epoch(epoch_start - 1, pending_train, time.monotonic() - pending_train["wall_time_s"])
 
     def snapshot(updates, totals, objectives, visits, mask_generator, streams):
         if totals["windows"] % recovery_every:
@@ -731,16 +757,8 @@ def run_simulation_scratch(config, *, stop_after_epoch=None, validation_fn=None,
         saved = make_sim_checkpoint(model, ema, optimizer, scheduler, scaler, epoch, successful_steps,
                                     spec, bundle["fingerprint"], config,
                                     {"manifest": bundle["manifest"], "files": bundle["file_hashes"]})
+        saved["train_metrics"] = train_metrics
         save_checkpoint(saved, str(folder / "checkpoint_latest.pth"))
         if (config["checkpoint_every"] and (epoch + 1) % config["checkpoint_every"] == 0) or epoch + 1 == end:
             save_checkpoint(saved, str(folder / f"checkpoint_{epoch}.pth"))
-        if validation_fn is None:
-            validation = evaluate(ema.averaged_model, action_val, relation_val, config, device, epoch)
-        else:
-            with isolated_evaluation_rng(list(range(torch.cuda.device_count()))):
-                validation = validation_fn(ema.averaged_model, action_val, relation_val, config, device, epoch)
-        metrics = {"epoch": epoch, "successful_steps": successful_steps, "train": train_metrics,
-                   "validation": validation, "next_lr": optimizer.param_groups[0]["lr"],
-                   "epoch_wall_time_s": time.monotonic() - started}
-        append_json(folder / "metrics.jsonl", metrics)
-        print(f"Epoch {epoch} metrics: {finite_json(metrics)}")
+        finish_epoch(epoch, train_metrics, started)
